@@ -305,12 +305,10 @@ fn main() -> io::Result<()> {
                 }
             });
 
-            // Task: IPC server
-            let ipc_handle = tokio::spawn(async move {
-                if let Err(e) = ipc_server.run().await {
-                    log::error!("IPC server error: {}", e);
-                }
-            });
+            // Task: IPC server. A failing bind (another daemon already owns
+            // the socket) must stop this process too: its Bluetooth half would
+            // otherwise fight the live daemon for the AirPods' AACP link.
+            let mut ipc_handle = tokio::spawn(async move { ipc_server.run().await });
 
             // Run bluetooth_main with graceful shutdown on SIGTERM/SIGINT
             let mut sigterm =
@@ -323,6 +321,19 @@ fn main() -> io::Result<()> {
                         Ok(()) => 0,
                         Err(e) => {
                             log::error!("Bluetooth error: {}", e);
+                            1
+                        }
+                    }
+                }
+                result = &mut ipc_handle => {
+                    match result {
+                        Ok(Ok(())) => 0,
+                        Ok(Err(e)) => {
+                            log::error!("IPC server error: {}", e);
+                            1
+                        }
+                        Err(e) => {
+                            log::error!("IPC server task failed: {}", e);
                             1
                         }
                     }
@@ -880,11 +891,20 @@ async fn try_airpods_init(
     .await
     {
         Ok(airpods_device) => {
+            let aacp = airpods_device.aacp_manager.clone();
+            let media = airpods_device.media_controller.clone();
             let mut managers = ctx.device_managers.write().await;
             managers
                 .entry(addr_str.clone())
-                .and_modify(|dm| dm.set_aacp(airpods_device.aacp_manager.clone()))
-                .or_insert_with(|| DeviceManagers::with_aacp(airpods_device.aacp_manager));
+                .and_modify(|dm| {
+                    dm.set_aacp(aacp.clone());
+                    dm.set_media(media.clone());
+                })
+                .or_insert_with(|| {
+                    let mut dm = DeviceManagers::with_aacp(aacp);
+                    dm.set_media(media);
+                    dm
+                });
             drop(managers);
             // Notify the TUI only once AACP is alive. The handle_aacp_event
             // path auto-creates a placeholder device entry if any AACP event
@@ -970,14 +990,107 @@ async fn bluetooth_main(
         });
     }
 
+    // Reconnect channel: fed by ConnectionLost (L2CAP died) and by failed
+    // inits. Retries with backoff for as long as BlueZ still reports the
+    // device connected; once the BT link itself is gone, the connection
+    // listener owns recovery via the next Connected=true event.
+    let (reconnect_tx, mut reconnect_rx) = unbounded_channel::<(Address, u16)>();
+
     // Command dispatcher - receives (mac, DeviceCommand) from TUI
     let dm_cmd = device_managers.clone();
     let adapter_cmd = adapter.clone();
+    let app_tx_cmd = app_tx.clone();
+    let cfg_cmd = config.clone();
+    let devices_cmd = devices_list.clone();
+    let rtx_cmd = reconnect_tx.clone();
     tokio::spawn(async move {
         while let Some((mac, cmd)) = cmd_rx.recv().await {
-            // Not held across the awaits below: a rename retries for up to
-            // 1.5 s, and inits and reconnects need the write lock meanwhile.
-            let aacp = dm_cmd.read().await.get(&mac).and_then(|dm| dm.get_aacp());
+            // Both handles are cloned under one short read: the lock must not
+            // be held across the awaits below (a rename retries for up to
+            // 1.5 s, and inits and reconnects need the write lock meanwhile).
+            let (aacp, media) = {
+                let managers = dm_cmd.read().await;
+                let entry = managers.get(&mac);
+                (
+                    entry.and_then(|dm| dm.get_aacp()),
+                    entry.and_then(|dm| dm.get_media()),
+                )
+            };
+            // A device seen only from its broadcasts has no session yet: book
+            // the BlueZ link here and let the connection listener run the usual
+            // AACP init once it comes up.
+            if let tui::app::DeviceCommand::ConnectDevice = cmd {
+                let Ok(addr) = mac.parse::<Address>() else {
+                    log::warn!("Invalid device address {}", mac);
+                    continue;
+                };
+                let device = match adapter_cmd.device(addr) {
+                    Ok(device) => device,
+                    Err(e) => {
+                        log::warn!("No BlueZ device for {}: {}", mac, e);
+                        continue;
+                    }
+                };
+                let name = devices_cmd
+                    .get(&mac)
+                    .filter(|d| !d.name.is_empty())
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "AirPods".to_string());
+                let path = format!(
+                    "/org/bluez/{}/dev_{}",
+                    adapter_cmd.name(),
+                    mac.replace(':', "_")
+                );
+                let ctx = AirPodsInitContext {
+                    app_tx: app_tx_cmd.clone(),
+                    device_managers: dm_cmd.clone(),
+                    config: cfg_cmd.clone(),
+                    reconnect_tx: rtx_cmd.clone(),
+                };
+                // Off the dispatcher: one connect can take seconds and would
+                // stall commands for every other device.
+                tokio::spawn(async move {
+                    if !device.is_connected().await.unwrap_or(false) {
+                        match tokio::time::timeout(Duration::from_secs(20), device.connect()).await
+                        {
+                            Ok(Ok(())) => info!("Connected {} on request", addr),
+                            Ok(Err(e)) => {
+                                log::warn!("Connecting {} failed: {}", addr, e);
+                                return;
+                            }
+                            Err(_) => {
+                                log::warn!("Connecting {} timed out", addr);
+                                return;
+                            }
+                        }
+                    }
+                    // BlueZ emits Connected=true only on the transition. When
+                    // the link is already up (a previous AACP session died),
+                    // no signal arrives, so start the session here;
+                    // try_airpods_init claims the slot atomically, so the
+                    // listener cannot double-run it.
+                    let product_id = match bluez_connection().await {
+                        Ok(conn) => read_product_id(&conn, &path).await,
+                        Err(e) => {
+                            log::warn!("Failed to connect for product ID lookup: {}", e);
+                            0
+                        }
+                    };
+                    spawn_airpods_init(addr, name, product_id, ctx);
+                });
+                continue;
+            }
+            // Audio routing rather than AACP: the media controller owns the card.
+            if let tui::app::DeviceCommand::SetMicrophoneMode(on) = cmd {
+                match media {
+                    Some(media) => media.lock().await.set_microphone_mode(on).await,
+                    None => log::debug!(
+                        "No media controller for {}, cannot switch the microphone",
+                        mac
+                    ),
+                }
+                continue;
+            }
             if let Some(aacp) = aacp {
                 match cmd {
                     tui::app::DeviceCommand::ControlCommand(id, value) => {
@@ -1005,16 +1118,15 @@ async fn bluetooth_main(
                             }
                         }
                     }
+                    // Handled above: neither needs AACP.
+                    tui::app::DeviceCommand::SetMicrophoneMode(_)
+                    | tui::app::DeviceCommand::ConnectDevice => {}
                 }
             }
         }
     });
 
-    // Reconnect channel: fed by ConnectionLost (L2CAP died) and by failed
-    // inits. Retries with backoff for as long as BlueZ still reports the
-    // device connected; once the BT link itself is gone, the connection
-    // listener owns recovery via the next Connected=true event.
-    let (reconnect_tx, mut reconnect_rx) = unbounded_channel::<(Address, u16)>();
+    // Retry failed AACP inits on a link BlueZ still reports as connected.
     {
         let app_tx = app_tx.clone();
         let dm = device_managers.clone();
@@ -1054,7 +1166,10 @@ async fn bluetooth_main(
                 let mut attempt: u32 = 0;
                 loop {
                     attempt += 1;
-                    let delay = Duration::from_secs((1u64 << attempt.min(5)).min(30));
+                    // First retry after half a second: a fresh link usually
+                    // just needs BlueZ to finish profile setup, and the old
+                    // 2 s floor made connects feel stalled.
+                    let delay = Duration::from_millis((250u64 << attempt.min(7)).min(30_000));
                     info!(
                         "AACP reconnect: {} ({}) attempt {} in {:?}",
                         name, addr, attempt, delay

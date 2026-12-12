@@ -15,6 +15,9 @@ use tokio::time::Duration;
 
 pub struct AirPodsDevice {
     pub aacp_manager: AACPManager,
+    /// The same handle the spawned session tasks hold; the daemon's command
+    /// dispatcher needs it for commands that touch audio routing.
+    pub media_controller: Arc<Mutex<MediaController>>,
 }
 
 impl AirPodsDevice {
@@ -387,10 +390,10 @@ impl AirPodsDevice {
             .emit_event(AACPEvent::SinglePod(single_pod))
             .await;
 
-        // media_controller and mac_address are used by spawned tasks above
-        // but not needed in the struct after initialization
-        drop(media_controller);
-        Ok(AirPodsDevice { aacp_manager })
+        Ok(AirPodsDevice {
+            aacp_manager,
+            media_controller,
+        })
     }
 
     /// Abort a half-dead init: close the L2CAP session (so the retry's fresh

@@ -7,10 +7,10 @@ use crate::config::Config;
 use crate::handoff::{
     Action, HandoffFsm, RECLAIM_SETTLE_MS, TAKEOVER_CHECK_MS, TAKEOVER_GIVE_UP_MS,
 };
-use crate::pulse_sinks::{KeepAlive, Sinks};
+use crate::pulse_sinks::{KeepAlive, Sinks, Sources};
 use futures::StreamExt;
 use libpulse_binding::callbacks::ListResult;
-use libpulse_binding::context::introspect::SinkInputInfo;
+use libpulse_binding::context::introspect::{SinkInputInfo, SourceOutputInfo};
 use libpulse_binding::context::{Context, FlagSet as ContextFlagSet};
 use libpulse_binding::def::Retval;
 use libpulse_binding::mainloop::standard::Mainloop;
@@ -95,6 +95,47 @@ fn choose_a2dp_profile(
     }
 }
 
+/// Pick the headset profile to activate for the microphone.
+///
+/// The highest priority wins, so `headset-head-unit` (mSBC) beats a CVSD
+/// profile when both are offered; a card limited to CVSD still works.
+fn choose_hfp_profile(
+    profiles: &[OwnedCardProfileInfo],
+    active: Option<&str>,
+    preferred: Option<&str>,
+) -> A2dpProfileChoice {
+    let usable = |p: &&OwnedCardProfileInfo| {
+        p.available
+            && p.name.as_deref().is_some_and(|n| {
+                n.starts_with("headset-head-unit") || n.starts_with("handsfree-head-unit")
+            })
+    };
+    let preferred = preferred.and_then(|want| {
+        let found = profiles
+            .iter()
+            .filter(usable)
+            .find(|p| p.name.as_deref() == Some(want));
+        if found.is_none() {
+            warn!(
+                "Configured hfp_profile {:?} is not available, using the default",
+                want
+            );
+        }
+        found
+    });
+    let Some(target) = preferred
+        .or_else(|| profiles.iter().filter(usable).max_by_key(|p| p.priority))
+        .and_then(|p| p.name.clone())
+    else {
+        return A2dpProfileChoice::Unavailable;
+    };
+    if active == Some(target.as_str()) {
+        A2dpProfileChoice::AlreadyActive(target)
+    } else {
+        A2dpProfileChoice::Switch(target)
+    }
+}
+
 enum AudioCommand {
     IsA2dpAvailable {
         card_index: u32,
@@ -149,6 +190,31 @@ enum AudioCommand {
         sink_name: String,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
+    GetSourceNameByMac {
+        mac: String,
+        reply: tokio::sync::oneshot::Sender<Option<String>>,
+    },
+    SetDefaultSource {
+        source_name: String,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    SetSourceMute {
+        source_name: String,
+        mute: bool,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    MoveAllSourceOutputs {
+        source_name: String,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    GetDefaultSource {
+        reply: tokio::sync::oneshot::Sender<Option<String>>,
+    },
+    ChooseHfpProfile {
+        card_index: u32,
+        preferred: Option<String>,
+        reply: tokio::sync::oneshot::Sender<A2dpProfileChoice>,
+    },
 }
 
 /// Spawn a single background thread that owns the PulseAudio Mainloop + Context.
@@ -202,6 +268,7 @@ fn spawn_audio_thread(
         }
         info!("PulseAudio audio thread connected and ready");
         let mut sinks = Sinks::default();
+        let mut sources = Sources::default();
 
         // Process commands
         while let Ok(cmd) = rx.recv() {
@@ -289,6 +356,45 @@ fn spawn_audio_thread(
                         pa_has_active_sink_input(&mut mainloop, &context, &mut sinks, &sink_name);
                     let _ = reply.send(result);
                 }
+                AudioCommand::GetSourceNameByMac { mac, reply } => {
+                    let result = pa_get_source_name_by_mac(&mut sources, &mac);
+                    let _ = reply.send(result);
+                }
+                AudioCommand::SetDefaultSource { source_name, reply } => {
+                    let result = pa_set_default_source(&mut mainloop, &mut context, &source_name);
+                    let _ = reply.send(result);
+                }
+                AudioCommand::SetSourceMute {
+                    source_name,
+                    mute,
+                    reply,
+                } => {
+                    let result =
+                        pa_set_source_mute_by_name(&mut mainloop, &mut context, &source_name, mute);
+                    let _ = reply.send(result);
+                }
+                AudioCommand::MoveAllSourceOutputs { source_name, reply } => {
+                    let result =
+                        pa_move_all_source_outputs(&mut mainloop, &mut context, &source_name);
+                    let _ = reply.send(result);
+                }
+                AudioCommand::GetDefaultSource { reply } => {
+                    let result = pa_get_default_source(&mut mainloop, &mut context);
+                    let _ = reply.send(result);
+                }
+                AudioCommand::ChooseHfpProfile {
+                    card_index,
+                    preferred,
+                    reply,
+                } => {
+                    let result = pa_choose_hfp_profile(
+                        &mut mainloop,
+                        &context,
+                        card_index,
+                        preferred.as_deref(),
+                    );
+                    let _ = reply.send(result);
+                }
             }
         }
 
@@ -369,12 +475,24 @@ fn pa_set_card_profile(
     card_index: u32,
     profile: &str,
 ) -> bool {
-    let mut introspector = context.introspect();
-    let op = introspector.set_card_profile_by_index(card_index, profile, None);
+    // The callback carries the outcome: a profile PipeWire does not accept
+    // must not be reported as a switch, or the caller routes audio to a sink
+    // that will never appear.
+    let success = Rc::new(RefCell::new(false));
+    let op = context.introspect().set_card_profile_by_index(
+        card_index,
+        profile,
+        Some(Box::new({
+            let success = success.clone();
+            move |result: bool| {
+                *success.borrow_mut() = result;
+            }
+        })),
+    );
     while op.get_state() == OperationState::Running {
         mainloop.iterate(false);
     }
-    true
+    *success.borrow()
 }
 
 fn pa_set_default_sink(mainloop: &mut Mainloop, context: &mut Context, sink_name: &str) -> bool {
@@ -518,6 +636,100 @@ fn pa_get_sink_name_by_mac(sinks: &mut Sinks, mac: &str) -> Option<String> {
     sinks.by_mac(mac).map(|s| s.name)
 }
 
+fn pa_get_source_name_by_mac(sources: &mut Sources, mac: &str) -> Option<String> {
+    sources.by_mac(mac).map(|s| {
+        debug!(
+            "Found input source {} (index {}) for {}",
+            s.name, s.index, mac
+        );
+        s.name
+    })
+}
+
+fn pa_set_default_source(
+    mainloop: &mut Mainloop,
+    context: &mut Context,
+    source_name: &str,
+) -> bool {
+    let op = context.set_default_source(source_name, |_| {});
+    while op.get_state() == OperationState::Running {
+        mainloop.iterate(false);
+    }
+    true
+}
+
+/// WirePlumber may leave the Bluetooth loopback source muted (observed after
+/// a profile switch), and a muted source hands recording clients zeros even
+/// when the transport itself is fine. Unmute it when routing the microphone.
+fn pa_set_source_mute_by_name(
+    mainloop: &mut Mainloop,
+    context: &mut Context,
+    source_name: &str,
+    mute: bool,
+) -> bool {
+    let success = Rc::new(RefCell::new(false));
+    let op = context.introspect().set_source_mute_by_name(
+        source_name,
+        mute,
+        Some(Box::new({
+            let success = success.clone();
+            move |result: bool| {
+                *success.borrow_mut() = result;
+            }
+        })),
+    );
+    while op.get_state() == OperationState::Running {
+        mainloop.iterate(false);
+    }
+    *success.borrow()
+}
+
+/// Move every recording stream onto `source_name`, the input-side mirror of
+/// [`pa_move_all_sink_inputs`].
+fn pa_move_all_source_outputs(
+    mainloop: &mut Mainloop,
+    context: &mut Context,
+    source_name: &str,
+) -> bool {
+    let indices = Rc::new(RefCell::new(Vec::<u32>::new()));
+    let op = context.introspect().get_source_output_info_list({
+        let indices = indices.clone();
+        move |result: ListResult<&SourceOutputInfo>| {
+            if let ListResult::Item(item) = result {
+                indices.borrow_mut().push(item.index);
+            }
+        }
+    });
+    while op.get_state() == OperationState::Running {
+        mainloop.iterate(false);
+    }
+    for idx in indices.borrow().iter().copied() {
+        let mut introspector = context.introspect();
+        let op = introspector.move_source_output_by_name(idx, source_name, None);
+        while op.get_state() == OperationState::Running {
+            mainloop.iterate(false);
+        }
+    }
+    true
+}
+
+fn pa_get_default_source(mainloop: &mut Mainloop, context: &mut Context) -> Option<String> {
+    let name = Rc::new(RefCell::new(None));
+    let op = context.introspect().get_server_info({
+        let name = name.clone();
+        move |info| {
+            *name.borrow_mut() = info
+                .default_source_name
+                .as_ref()
+                .map(|name| name.to_string());
+        }
+    });
+    while op.get_state() == OperationState::Running {
+        mainloop.iterate(false);
+    }
+    name.borrow().clone()
+}
+
 fn pa_choose_a2dp_profile(
     mainloop: &mut Mainloop,
     context: &Context,
@@ -529,6 +741,20 @@ fn pa_choose_a2dp_profile(
         .iter()
         .find(|c| c.index == card_index)
         .map(|card| choose_a2dp_profile(&card.profiles, card.active_profile.as_deref(), preferred))
+        .unwrap_or(A2dpProfileChoice::Unavailable)
+}
+
+fn pa_choose_hfp_profile(
+    mainloop: &mut Mainloop,
+    context: &Context,
+    card_index: u32,
+    preferred: Option<&str>,
+) -> A2dpProfileChoice {
+    let cards = pa_get_card_info_list(mainloop, context);
+    cards
+        .iter()
+        .find(|c| c.index == card_index)
+        .map(|card| choose_hfp_profile(&card.profiles, card.active_profile.as_deref(), preferred))
         .unwrap_or(A2dpProfileChoice::Unavailable)
 }
 
@@ -661,6 +887,62 @@ async fn audio_cmd_has_active_sink_input(tx: &AudioTx, sink_name: &str) -> bool 
     audio_request(tx, false, |reply| AudioCommand::HasActiveSinkInput {
         sink_name,
         reply,
+    })
+    .await
+}
+
+async fn audio_cmd_get_source_name_by_mac(tx: &AudioTx, mac: &str) -> Option<String> {
+    let mac = mac.to_string();
+    audio_request(tx, None, |reply| AudioCommand::GetSourceNameByMac {
+        mac,
+        reply,
+    })
+    .await
+}
+
+async fn audio_cmd_set_default_source(tx: &AudioTx, source_name: &str) -> bool {
+    let source_name = source_name.to_string();
+    audio_request(tx, false, |reply| AudioCommand::SetDefaultSource {
+        source_name,
+        reply,
+    })
+    .await
+}
+
+async fn audio_cmd_set_source_mute(tx: &AudioTx, source_name: &str, mute: bool) -> bool {
+    let source_name = source_name.to_string();
+    audio_request(tx, false, |reply| AudioCommand::SetSourceMute {
+        source_name,
+        mute,
+        reply,
+    })
+    .await
+}
+
+async fn audio_cmd_move_all_source_outputs(tx: &AudioTx, source_name: &str) -> bool {
+    let source_name = source_name.to_string();
+    audio_request(tx, false, |reply| AudioCommand::MoveAllSourceOutputs {
+        source_name,
+        reply,
+    })
+    .await
+}
+
+async fn audio_cmd_get_default_source(tx: &AudioTx) -> Option<String> {
+    audio_request(tx, None, |reply| AudioCommand::GetDefaultSource { reply }).await
+}
+
+async fn audio_cmd_choose_hfp_profile(
+    tx: &AudioTx,
+    card_index: u32,
+    preferred: Option<String>,
+) -> A2dpProfileChoice {
+    audio_request(tx, A2dpProfileChoice::Unavailable, |reply| {
+        AudioCommand::ChooseHfpProfile {
+            card_index,
+            preferred,
+            reply,
+        }
     })
     .await
 }
@@ -896,6 +1178,13 @@ struct MediaControllerState {
     config: Config,
     audio_tx: std::sync::mpsc::Sender<AudioCommand>,
     session_conn: Option<zbus::Connection>,
+    /// The card is in headset mode: the AirPods microphone is the input.
+    mic_active: bool,
+    /// Silence into the HFP sink; the SCO link drops without a stream.
+    mic_keepalive: Option<KeepAlive>,
+    /// Default source to put back when headset mode is switched off.
+    prev_default_source: Option<String>,
+    app_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::tui::app::AppEvent>>,
 }
 
 impl MediaControllerState {
@@ -903,7 +1192,7 @@ impl MediaControllerState {
         config: Config,
         app_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::tui::app::AppEvent>>,
     ) -> Self {
-        let audio_tx = spawn_audio_thread(app_tx);
+        let audio_tx = spawn_audio_thread(app_tx.clone());
         MediaControllerState {
             connected_device_mac: String::new(),
             local_mac: String::new(),
@@ -920,6 +1209,10 @@ impl MediaControllerState {
             config,
             audio_tx,
             session_conn: None,
+            mic_active: false,
+            mic_keepalive: None,
+            prev_default_source: None,
+            app_tx,
         }
     }
 }
@@ -1398,6 +1691,14 @@ impl MediaController {
 
     pub async fn activate_a2dp_profile(&self) {
         debug!("Entering activate_a2dp_profile");
+        // Headset mode owns the card while it is on: re-assert HFP rather than
+        // fight it, so ear detection, play and reclaim all keep the microphone
+        // instead of dragging the card back to A2DP underneath it.
+        if self.state.lock().await.mic_active {
+            debug!("Microphone mode is on, re-asserting HFP instead of A2DP");
+            self.activate_hfp_profile().await;
+            return;
+        }
         let state = self.state.lock().await;
 
         if state.connected_device_mac.is_empty() {
@@ -1532,6 +1833,183 @@ impl MediaController {
         } else {
             error!("Device index not available for activating profile.");
         }
+    }
+
+    /// Tell the UI which way the switch went. There is no sender in tests.
+    async fn emit_microphone_mode(&self, active: bool) {
+        let (app_tx, mac) = {
+            let state = self.state.lock().await;
+            (state.app_tx.clone(), state.connected_device_mac.clone())
+        };
+        if let Some(tx) = app_tx {
+            let _ = tx.send(crate::tui::app::AppEvent::MicrophoneMode { mac, active });
+        }
+    }
+
+    /// Turn headset (HFP) mode on or off.
+    ///
+    /// On is a profile switch plus source routing; off gives the card back to
+    /// A2DP and restores whatever the default source was.
+    pub async fn set_microphone_mode(&self, on: bool) {
+        let active = self.state.lock().await.mic_active;
+        if on == active {
+            // Idempotent: report the state again so the UI cannot drift.
+            self.emit_microphone_mode(active).await;
+            return;
+        }
+
+        if on {
+            let mut previous = {
+                let state = self.state.lock().await;
+                state.prev_default_source.clone()
+            };
+            if previous.is_none() {
+                let audio_tx = {
+                    let state = self.state.lock().await;
+                    state.audio_tx.clone()
+                };
+                previous = audio_cmd_get_default_source(&audio_tx).await;
+            }
+            if previous.is_some() {
+                self.state.lock().await.prev_default_source = previous;
+            }
+            let ok = self.activate_hfp_profile().await;
+            self.state.lock().await.mic_active = ok;
+            self.emit_microphone_mode(ok).await;
+            return;
+        }
+
+        // Off: clear the flag first, so the A2DP activation below is not
+        // redirected straight back into headset mode.
+        let (previous, audio_tx) = {
+            let mut state = self.state.lock().await;
+            state.mic_active = false;
+            state.mic_keepalive = None;
+            (state.prev_default_source.take(), state.audio_tx.clone())
+        };
+        if let Some(source) = previous
+            && !audio_cmd_set_default_source(&audio_tx, &source).await
+        {
+            warn!("Could not restore the default source {}", source);
+        }
+        self.activate_a2dp_profile().await;
+        self.emit_microphone_mode(false).await;
+    }
+
+    /// Switch the card to a headset profile and route both directions.
+    ///
+    /// The return value is about the profile alone: a source that never shows
+    /// up leaves headset mode on but logs that the microphone may stay silent.
+    async fn activate_hfp_profile(&self) -> bool {
+        debug!("Entering activate_hfp_profile");
+        let (mac, audio_tx, device_index) = {
+            let state = self.state.lock().await;
+            if state.connected_device_mac.is_empty() {
+                warn!("Connected device MAC is empty, cannot activate the HFP profile");
+                return false;
+            }
+            (
+                state.connected_device_mac.clone(),
+                state.audio_tx.clone(),
+                state.device_index,
+            )
+        };
+
+        let mut current_device_index = device_index;
+        if current_device_index.is_none() {
+            debug!("Device index not found, polling for it.");
+            for attempt in 0..8 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                }
+                current_device_index = audio_cmd_get_device_index(&audio_tx, &mac).await;
+                if current_device_index.is_some() {
+                    break;
+                }
+            }
+            if let Some(idx) = current_device_index {
+                self.state.lock().await.device_index = Some(idx);
+            } else {
+                warn!(
+                    "No PulseAudio card appeared for {}. Cannot activate the HFP profile.",
+                    mac
+                );
+                return false;
+            }
+        }
+        let Some(idx) = current_device_index else {
+            return false;
+        };
+
+        let preferred = self.state.lock().await.config.hfp_profile.clone();
+        let profile_ok = match audio_cmd_choose_hfp_profile(&audio_tx, idx, preferred).await {
+            A2dpProfileChoice::AlreadyActive(profile) => {
+                debug!("HFP profile {} already active, not switching", profile);
+                true
+            }
+            A2dpProfileChoice::Switch(profile) => {
+                info!("Activating HFP profile for AirPods: {}", profile);
+                audio_cmd_set_card_profile(&audio_tx, idx, &profile).await
+            }
+            A2dpProfileChoice::Unavailable => {
+                warn!("No HFP/headset profile available for {}", mac);
+                return false;
+            }
+        };
+        if !profile_ok {
+            warn!("Failed to activate the HFP profile for {}", mac);
+            return false;
+        }
+
+        // `bluez_input` only exists once the card is on a profile with an
+        // input; it appears a moment after the switch.
+        let mut source_name = None;
+        for attempt in 0..8 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(750)).await;
+            }
+            source_name = audio_cmd_get_source_name_by_mac(&audio_tx, &mac).await;
+            if source_name.is_some() {
+                break;
+            }
+        }
+        match source_name {
+            Some(source) => {
+                audio_cmd_set_default_source(&audio_tx, &source).await;
+                audio_cmd_set_source_mute(&audio_tx, &source, false).await;
+                audio_cmd_move_all_source_outputs(&audio_tx, &source).await;
+                info!("Routed the default source to {}", source);
+            }
+            None => warn!(
+                "No input source appeared for {} after the HFP switch; the microphone may stay silent",
+                mac
+            ),
+        }
+
+        // Playback follows the card into the headset sink, as it does in A2DP.
+        let mut sink_name = None;
+        for attempt in 0..5 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(750)).await;
+            }
+            sink_name = audio_cmd_get_sink_name_by_mac(&audio_tx, &mac).await;
+            if sink_name.is_some() {
+                break;
+            }
+        }
+        if let Some(sink_name) = sink_name {
+            audio_cmd_set_default_sink(&audio_tx, &sink_name).await;
+            audio_cmd_move_all_sink_inputs(&audio_tx, &sink_name).await;
+            audio_cmd_set_sink_mute(&audio_tx, &sink_name, false).await;
+            info!("Rerouted audio output to {}", sink_name);
+            // AirPods send microphone data only once audio goes their way, and
+            // the SCO link closes without a stream: silence for the whole
+            // session, not the handoff keep-alive's 90 seconds.
+            self.state.lock().await.mic_keepalive = KeepAlive::start_unbounded(&sink_name);
+        } else {
+            warn!("Could not find the HFP sink for {} to route playback", mac);
+        }
+        true
     }
 
     /// Pause playing players and remember them for an ear-detection resume;
@@ -1767,6 +2245,13 @@ impl MediaController {
         debug!("Entering deactivate_a2dp_profile");
         let mut state = self.state.lock().await;
 
+        // The HFP sink disappears with the profile: a keep-alive writing into
+        // it would only log errors. Headset mode stays on and re-arms it when
+        // the pods come back (see the gate in activate_a2dp_profile).
+        if state.mic_active {
+            state.mic_keepalive = None;
+        }
+
         if state.device_index.is_none() {
             let mac = state.connected_device_mac.clone();
             let audio_tx = state.audio_tx.clone();
@@ -2000,6 +2485,56 @@ mod tests {
         assert_eq!(
             choose_a2dp_profile(&airpods_profiles(), Some("off"), Some("a2dp-sink-ldac")),
             A2dpProfileChoice::Switch("a2dp-sink".into())
+        );
+    }
+
+    #[test]
+    fn msc_headset_profile_wins_over_cvsd() {
+        assert_eq!(
+            choose_hfp_profile(&airpods_profiles(), Some("a2dp-sink"), None),
+            A2dpProfileChoice::Switch("headset-head-unit".into())
+        );
+    }
+
+    #[test]
+    fn an_active_hfp_profile_is_not_switched_again() {
+        assert_eq!(
+            choose_hfp_profile(&airpods_profiles(), Some("headset-head-unit"), None),
+            A2dpProfileChoice::AlreadyActive("headset-head-unit".into())
+        );
+    }
+
+    #[test]
+    fn configured_hfp_profile_is_honoured_when_available() {
+        assert_eq!(
+            choose_hfp_profile(
+                &airpods_profiles(),
+                Some("a2dp-sink"),
+                Some("headset-head-unit-cvsd")
+            ),
+            A2dpProfileChoice::Switch("headset-head-unit-cvsd".into())
+        );
+        assert_eq!(
+            choose_hfp_profile(
+                &airpods_profiles(),
+                Some("a2dp-sink"),
+                Some("headset-head-unit-ldac")
+            ),
+            A2dpProfileChoice::Switch("headset-head-unit".into())
+        );
+    }
+
+    #[test]
+    fn no_available_headset_profile_is_unavailable() {
+        let mut profiles = airpods_profiles();
+        for p in &mut profiles {
+            if p.name.as_deref().is_some_and(|n| n.starts_with("headset")) {
+                p.available = false;
+            }
+        }
+        assert_eq!(
+            choose_hfp_profile(&profiles, Some("a2dp-sink"), None),
+            A2dpProfileChoice::Unavailable
         );
     }
 

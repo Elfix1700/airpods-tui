@@ -5,6 +5,7 @@ use crate::bluetooth::aacp::{
 use crate::devices::enums::AirPodsNoiseControlMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,6 +14,10 @@ pub enum DeviceCommand {
     Rename(String),
     /// A daemon setting rather than an AirPods one: see `DeviceData::single_pod`.
     SetSinglePod(bool),
+    /// Run the card as a headset (HFP) so the AirPods microphone carries audio.
+    SetMicrophoneMode(bool),
+    /// Bring a device we know only from its broadcasts onto this host.
+    ConnectDevice,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +36,11 @@ pub enum AppEvent {
         product_id: u16,
     },
     AACPEvent(String, Box<crate::bluetooth::aacp::AACPEvent>),
+    /// The daemon switched the card between HFP (microphone) and A2DP.
+    MicrophoneMode {
+        mac: String,
+        active: bool,
+    },
     AudioUnavailable,
 }
 
@@ -84,7 +94,10 @@ pub struct AirPodsDeviceState {
     pub tone_volume: Option<u8>,
     pub volume_swipe_length: Option<u8>,
     pub adaptive_noise_level: Option<u8>,
+    /// Apple's microphone routing setting (0x01); unrelated to HFP.
     pub mic_mode: Option<u8>,
+    /// The card is in headset mode: the AirPods microphone is the input.
+    pub mic_active: bool,
     // Ear detection
     pub ear_left: Option<EarDetectionStatus>,
     pub ear_right: Option<EarDetectionStatus>,
@@ -151,6 +164,10 @@ impl DeviceState {
     }
 }
 
+/// A connect request is shown as pending for as long as the daemon's D-Bus
+/// call may take; after that the hint goes back to "Connect".
+const CONNECT_STATUS_TIMEOUT: Duration = Duration::from_secs(20);
+
 pub struct App {
     pub devices: HashMap<String, DeviceState>,
     pub device_order: Vec<String>,
@@ -163,6 +180,9 @@ pub struct App {
     pub rename_mode: Option<String>,
     pub show_info: bool,
     pub audio_unavailable: bool,
+    /// A connect request in flight: (`mac`, when it was sent). The nearby
+    /// pane shows "Connecting…" until the device appears or this ages out.
+    pub connecting: Option<(String, Instant)>,
 }
 
 impl App {
@@ -182,6 +202,7 @@ impl App {
             rename_mode: None,
             show_info: false,
             audio_unavailable: false,
+            connecting: None,
         }
     }
 
@@ -209,7 +230,7 @@ impl App {
     pub fn noise_control_rows(&self) -> usize {
         match self.selected_device() {
             Some(DeviceState::AirPods(s)) if s.has_anc => {
-                crate::tui::ui::noise_mode_list(s.has_adaptive, s.allow_off_mode).len()
+                crate::tui::ui::noise_mode_list(s.has_adaptive).len()
             }
             _ => 0,
         }
@@ -265,6 +286,12 @@ impl App {
             value: s.mic_mode.unwrap_or(0),
             options: &["Automatic", "Always Right AirPod", "Always Left AirPod"],
             cmd: ControlCommandIdentifiers::MicMode,
+        });
+        // Headset mode is plain Bluetooth, not an AirPods feature: offered on
+        // every model, unlike the rows gated on has_anc above.
+        audio.push(SettingsItem::Microphone {
+            label: "Microphone (HFP)",
+            value: s.mic_active,
         });
         audio.push(SettingsItem::Toggle {
             label: "Automatic Ear Detection",
@@ -434,6 +461,7 @@ impl App {
                 name,
                 product_id,
             } => {
+                self.clear_connecting(&mac);
                 if self.devices.contains_key(&mac) {
                     if let Some(DeviceState::AirPods(s)) = self.devices.get_mut(&mac) {
                         s.name = name;
@@ -484,6 +512,7 @@ impl App {
                 }
             }
             AppEvent::DeviceDisconnected(mac) => {
+                self.clear_connecting(&mac);
                 self.devices.remove(&mac);
                 self.device_order.retain(|m| m != &mac);
                 if self.selected_device_idx >= self.device_order.len()
@@ -495,6 +524,11 @@ impl App {
             AppEvent::AACPEvent(mac, event) => {
                 self.handle_aacp_event(&mac, *event);
             }
+            AppEvent::MicrophoneMode { mac, active } => {
+                if let Some(DeviceState::AirPods(s)) = self.devices.get_mut(&mac) {
+                    s.mic_active = active;
+                }
+            }
             AppEvent::AudioUnavailable => {
                 self.audio_unavailable = true;
             }
@@ -503,6 +537,13 @@ impl App {
 
     /// Drain all pending AppEvents and update state.
     pub fn process_events(&mut self) {
+        if self
+            .connecting
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= CONNECT_STATUS_TIMEOUT)
+        {
+            self.connecting = None;
+        }
         while let Ok(event) = self.rx.try_recv() {
             self.handle_event(event);
         }
@@ -703,6 +744,48 @@ impl App {
         }
     }
 
+    pub fn send_microphone_mode(&self, mac: &str, on: bool) {
+        if let Some(tx) = &self.command_tx
+            && let Err(e) = tx.send((mac.to_string(), DeviceCommand::SetMicrophoneMode(on)))
+        {
+            log::warn!("Failed to send the microphone toggle: {}", e);
+        }
+    }
+
+    /// Ask the daemon to connect the selected device.
+    ///
+    /// A device that already has a session is left alone: connecting again
+    /// would drop the AACP session it is using right now.
+    pub fn connect_selected(&mut self) {
+        let Some(mac) = self.selected_mac().cloned() else {
+            return;
+        };
+        if let Some(DeviceState::AirPods(s)) = self.devices.get(&mac)
+            && s.connected
+        {
+            return;
+        }
+        self.connecting = Some((mac.clone(), Instant::now()));
+        if let Some(tx) = &self.command_tx
+            && let Err(e) = tx.send((mac, DeviceCommand::ConnectDevice))
+        {
+            log::warn!("Failed to request a connection: {}", e);
+            self.connecting = None;
+        }
+    }
+
+    /// Whether a connect request for `mac` is still worth showing.
+    pub fn is_connecting(&self, mac: &str) -> bool {
+        matches!(self.connecting.as_ref(), Some((m, at)) if m == mac
+            && at.elapsed() < CONNECT_STATUS_TIMEOUT)
+    }
+
+    fn clear_connecting(&mut self, mac: &str) {
+        if self.connecting.as_ref().is_some_and(|(m, _)| m == mac) {
+            self.connecting = None;
+        }
+    }
+
     pub fn send_rename(&self, mac: &str, name: String) {
         if let Some(tx) = &self.command_tx
             && let Err(e) = tx.send((mac.to_string(), DeviceCommand::Rename(name.clone())))
@@ -760,6 +843,8 @@ pub enum SettingsItem {
         right: bool,
         value: u8,
     },
+    /// The daemon's headset-mode switch: on while the AirPods microphone is in use.
+    Microphone { label: &'static str, value: bool },
 }
 
 #[cfg(test)]
@@ -1037,6 +1122,7 @@ mod tests {
             SettingsItem::CycleBit { label, .. } => label,
             SettingsItem::SinglePod { label, .. } => label,
             SettingsItem::HoldMode { label, .. } => label,
+            SettingsItem::Microphone { label, .. } => label,
         }
     }
 
@@ -1191,17 +1277,73 @@ mod tests {
     }
 
     #[test]
-    fn noise_control_rows_grows_with_options() {
+    fn noise_control_rows_always_lists_off_on_anc_models() {
         let (mut app, _) = mk_app();
         app.handle_event(connected(MAC, "Pods", PRO2));
-        // Default: has_adaptive=true, allow_off=false → 3 rows (Trans, Adaptive, NC)
-        assert_eq!(app.noise_control_rows(), 3);
-        // Enable allow_off via control command
+        // Off is always drawn on ANC models: Trans, Adaptive, NC, Off.
+        assert_eq!(app.noise_control_rows(), 4);
+        // The Off Listening Mode toggle no longer changes the row count.
         app.handle_event(aacp(
             MAC,
             cc(ControlCommandIdentifiers::AllowOffOption, 0x01),
         ));
         assert_eq!(app.noise_control_rows(), 4);
+    }
+
+    #[test]
+    fn the_microphone_hfp_row_exists_on_connected_devices() {
+        for product_id in [PRO2, AIRPODS3] {
+            let (mut app, _) = mk_app();
+            app.handle_event(connected(MAC, "Pods", product_id));
+            assert!(app.settings_items().iter().any(|i| matches!(
+                i,
+                SettingsItem::Microphone { label, value }
+                    if *label == "Microphone (HFP)" && !*value
+            )));
+        }
+    }
+
+    #[test]
+    fn microphone_mode_event_updates_the_state() {
+        let (mut app, _) = mk_app();
+        app.handle_event(connected(MAC, "Pods", PRO2));
+        app.handle_event(AppEvent::MicrophoneMode {
+            mac: MAC.into(),
+            active: true,
+        });
+        assert!(airpods(&app, MAC).mic_active);
+        assert!(
+            app.settings_items()
+                .iter()
+                .any(|i| matches!(i, SettingsItem::Microphone { value: true, .. }))
+        );
+        app.handle_event(AppEvent::MicrophoneMode {
+            mac: MAC.into(),
+            active: false,
+        });
+        assert!(!airpods(&app, MAC).mic_active);
+    }
+
+    #[test]
+    fn connect_is_requested_only_for_a_nearby_device() {
+        let (mut app, mut cmd_rx) = mk_app();
+        app.handle_event(AppEvent::DeviceNearby {
+            mac: MAC.into(),
+            name: "Pods".into(),
+            product_id: PRO2,
+        });
+        app.connect_selected();
+        assert!(app.is_connecting(MAC));
+        match cmd_rx.try_recv().expect("connect emitted") {
+            (mac, DeviceCommand::ConnectDevice) => assert_eq!(mac, MAC),
+            _ => panic!("expected ConnectDevice"),
+        }
+        // A device with a session must be left alone: connecting again would
+        // drop the AACP session it is already using.
+        app.handle_event(connected(MAC, "Pods", PRO2));
+        assert!(!app.is_connecting(MAC));
+        app.connect_selected();
+        assert!(cmd_rx.try_recv().is_err());
     }
 
     #[test]

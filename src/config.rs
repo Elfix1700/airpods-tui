@@ -35,6 +35,9 @@ pub struct Config {
     /// default) picks the highest-priority A2DP profile, the same one
     /// WirePlumber would choose; on AirPods that is AAC.
     pub a2dp_profile: Option<String>,
+    /// Card profile to use for the microphone (HFP). `None` (the default)
+    /// picks the highest-priority headset profile (mSBC on AirPods).
+    pub hfp_profile: Option<String>,
 }
 
 impl Default for Config {
@@ -56,6 +59,7 @@ impl Default for Config {
             ble_scan: true,
             auto_connect: true,
             a2dp_profile: None,
+            hfp_profile: None,
         }
     }
 }
@@ -197,6 +201,19 @@ volume_set_command = ["echo", "{}"]
                 "wireplumber".into(),
             ])
         );
+    }
+
+    #[test]
+    fn hfp_profile_defaults_to_none() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.hfp_profile.is_none());
+        assert!(Config::default().hfp_profile.is_none());
+    }
+
+    #[test]
+    fn config_can_pin_the_hfp_profile() {
+        let cfg: Config = toml::from_str(r#"hfp_profile = "headset-head-unit-cvsd""#).unwrap();
+        assert_eq!(cfg.hfp_profile.as_deref(), Some("headset-head-unit-cvsd"));
     }
 
     #[tokio::test]

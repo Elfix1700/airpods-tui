@@ -63,11 +63,29 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             select_noise_row(app, row);
         }
 
-        // Toggle conversation awareness directly
-        KeyCode::Char('c') => toggle_conversation_awareness(app),
+        // `c` connects a device seen only from its broadcasts; once it has a
+        // session the key keeps its old job of toggling conversation awareness.
+        KeyCode::Char('c') => {
+            if selected_connected(app) {
+                toggle_conversation_awareness(app);
+            } else {
+                app.connect_selected();
+            }
+        }
 
-        // Space/Enter - activate the focused row
-        KeyCode::Char(' ') | KeyCode::Enter => activate_row(app),
+        // Toggle headset (HFP) mode: the AirPods microphone and playback drop
+        // to headset quality while it is on.
+        KeyCode::Char('m') => toggle_microphone(app),
+
+        // Enter connects a nearby device; with a session it activates the row.
+        KeyCode::Enter => {
+            if selected_connected(app) {
+                activate_row(app);
+            } else {
+                app.connect_selected();
+            }
+        }
+        KeyCode::Char(' ') => activate_row(app),
 
         // Device info popup
         KeyCode::Char('i') => app.show_info = !app.show_info,
@@ -113,6 +131,10 @@ fn handle_rename_key(app: &mut App, key: KeyEvent) {
 
 fn has_settings(app: &App) -> bool {
     matches!(app.selected_device(), Some(DeviceState::AirPods(s)) if s.has_anc)
+}
+
+fn selected_connected(app: &App) -> bool {
+    matches!(app.selected_device(), Some(DeviceState::AirPods(s)) if s.connected)
 }
 
 /// Pull the cursor back onto a row that exists and does something.
@@ -265,6 +287,13 @@ fn adjust_settings_item(app: &mut App, dir: i8) {
                 set_single_pod(app, enable);
             }
         }
+        SettingsItem::Microphone { value, .. } => {
+            // Left turns it off, Right on, like the hold-cycle rows.
+            let enable = dir > 0;
+            if enable != value {
+                set_microphone(app, enable);
+            }
+        }
         SettingsItem::Toggle { .. } => {}
     }
 }
@@ -373,17 +402,50 @@ fn set_noise_mode(app: &mut App, mode: AirPodsNoiseControlMode) {
     let Some(mac) = app.selected_mac().cloned() else {
         return;
     };
+    let mut enable_off_first = false;
     match app.devices.get_mut(&mac) {
         Some(DeviceState::AirPods(state)) if state.has_anc => {
+            // Off is always drawn, but the AirPods only accept it once Off
+            // Listening Mode is on. Enable that first, exactly as iOS does.
+            if mode == AirPodsNoiseControlMode::Off && !state.allow_off_mode {
+                state.allow_off_mode = true;
+                enable_off_first = true;
+            }
             state.listening_mode = mode.clone();
         }
         _ => return,
+    }
+    // One mpsc channel, one sequential dispatcher and one L2CAP socket, so the
+    // device sees the enable before the mode.
+    if enable_off_first {
+        app.send_command(&mac, ControlCommandIdentifiers::AllowOffOption, vec![0x01]);
     }
     app.send_command(
         &mac,
         ControlCommandIdentifiers::ListeningMode,
         vec![mode.to_byte()],
     );
+}
+
+/// Switch the card to HFP (microphone) or back to A2DP. No optimistic update:
+/// the daemon reports the result, since the profile switch can fail.
+fn set_microphone(app: &mut App, on: bool) {
+    let Some(mac) = app.selected_mac().cloned() else {
+        return;
+    };
+    app.send_microphone_mode(&mac, on);
+}
+
+fn toggle_microphone(app: &mut App) {
+    let Some(mac) = app.selected_mac().cloned() else {
+        return;
+    };
+    // A device known only from its broadcasts has no session to switch.
+    let on = match app.devices.get(&mac) {
+        Some(DeviceState::AirPods(s)) if s.connected => !s.mic_active,
+        _ => return,
+    };
+    app.send_microphone_mode(&mac, on);
 }
 
 fn toggle_conversation_awareness(app: &mut App) {
@@ -419,14 +481,14 @@ fn activate_row(app: &mut App) {
 
 /// Apply the noise mode drawn at `row` of the noise-control list, if that row exists.
 fn select_noise_row(app: &mut App, row: usize) {
-    let (has_anc, has_adaptive, allow_off) = match app.selected_device() {
-        Some(DeviceState::AirPods(s)) => (s.has_anc, s.has_adaptive, s.allow_off_mode),
+    let (has_anc, has_adaptive) = match app.selected_device() {
+        Some(DeviceState::AirPods(s)) => (s.has_anc, s.has_adaptive),
         _ => return,
     };
     if !has_anc {
         return;
     }
-    if let Some(mode) = crate::tui::ui::noise_mode_list(has_adaptive, allow_off)
+    if let Some(mode) = crate::tui::ui::noise_mode_list(has_adaptive)
         .into_iter()
         .nth(row)
     {
@@ -473,8 +535,8 @@ fn activate_settings_row(app: &mut App) {
                     ControlCommandIdentifiers::InCaseToneConfig => {
                         state.in_case_tone = Some(new_val)
                     }
-                    // Adds or removes the Off row in Noise Control, so the
-                    // cursor there can end up past the end.
+                    // No longer changes what Noise Control draws: the Off
+                    // row is permanent, this only controls the device setting.
                     ControlCommandIdentifiers::AllowOffOption => state.allow_off_mode = new_val,
                     _ => {}
                 }
@@ -501,6 +563,7 @@ fn activate_settings_row(app: &mut App) {
         }
         SettingsItem::CycleBit { bit, .. } => toggle_cycle_bit(app, bit),
         SettingsItem::SinglePod { value, .. } => set_single_pod(app, !value),
+        SettingsItem::Microphone { value, .. } => app.send_microphone_mode(&mac, !value),
         SettingsItem::HoldMode { right, value, .. } => set_hold_mode(app, right, 1 - value),
         SettingsItem::Slider { .. } => {
             // Sliders are adjusted with Left/Right.
@@ -553,7 +616,8 @@ mod tests {
             | SettingsItem::Slider { label, .. }
             | SettingsItem::CycleBit { label, .. }
             | SettingsItem::SinglePod { label, .. }
-            | SettingsItem::HoldMode { label, .. } => Some(label),
+            | SettingsItem::HoldMode { label, .. }
+            | SettingsItem::Microphone { label, .. } => Some(label),
         }
     }
 
@@ -581,6 +645,29 @@ mod tests {
         let (mut app, _) = mk_app(PRO2);
         handle_key(&mut app, key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn c_connects_a_nearby_device_instead_of_toggling_awareness() {
+        let (_etx, erx) = mpsc::unbounded_channel::<AppEvent>();
+        let (ctx, mut crx) = mpsc::unbounded_channel();
+        let mut app = App::new(erx, ctx);
+        app.handle_event(AppEvent::DeviceNearby {
+            mac: MAC_A.into(),
+            name: "Pods".into(),
+            product_id: PRO2,
+        });
+        handle_key(&mut app, key(KeyCode::Char('c')));
+        match crx.try_recv().expect("connect command") {
+            (mac, DeviceCommand::ConnectDevice) => assert_eq!(mac, MAC_A),
+            _ => panic!("expected ConnectDevice"),
+        }
+        // Nothing is connected yet, so there is no session to configure.
+        let s = match app.devices.get(MAC_A) {
+            Some(DeviceState::AirPods(s)) => s,
+            _ => panic!(),
+        };
+        assert!(!s.conversation_awareness);
     }
 
     #[test]
@@ -667,11 +754,11 @@ mod tests {
     #[test]
     fn down_clamps_to_max_row() {
         let (mut app, _) = mk_app(PRO2);
-        // NoiseControl rows = 3 → max idx 2
+        // NoiseControl rows = 4 (Off is always drawn) → max idx 3
         for _ in 0..10 {
             handle_key(&mut app, key(KeyCode::Down));
         }
-        assert_eq!(app.section_row, 2);
+        assert_eq!(app.section_row, 3);
     }
 
     #[test]
@@ -775,16 +862,29 @@ mod tests {
                     )),
                 ));
             }
-            let (has_adaptive, allow_off_mode) = match app.selected_device() {
-                Some(DeviceState::AirPods(s)) => (s.has_adaptive, s.allow_off_mode),
+            let has_adaptive = match app.selected_device() {
+                Some(DeviceState::AirPods(s)) => s.has_adaptive,
                 _ => panic!("no device"),
             };
-            assert_eq!(allow_off_mode, allow_off);
-            let rows = crate::tui::ui::noise_mode_list(has_adaptive, allow_off_mode);
+            let rows = crate::tui::ui::noise_mode_list(has_adaptive);
 
             for (idx, mode) in rows.iter().enumerate() {
                 let digit = char::from_digit(idx as u32 + 1, 10).unwrap();
                 handle_key(&mut app, key(KeyCode::Char(digit)));
+                // Off is listed even when the device has it disabled: picking
+                // it enables Off Listening Mode before switching.
+                if *mode == AirPodsNoiseControlMode::Off && !allow_off {
+                    let (_, cmd) = cmd_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| panic!("key {digit} did not enable Off"));
+                    assert!(matches!(
+                        cmd,
+                        DeviceCommand::ControlCommand(
+                            ControlCommandIdentifiers::AllowOffOption,
+                            ref v
+                        ) if v == &vec![0x01]
+                    ));
+                }
                 let (_, cmd) = cmd_rx
                     .try_recv()
                     .unwrap_or_else(|_| panic!("key {digit} sent nothing for {rows:?}"));
@@ -809,10 +909,129 @@ mod tests {
     }
 
     #[test]
-    fn key_3_does_nothing_when_no_adaptive() {
+    fn key_3_sets_off_when_no_adaptive() {
+        // Rows are [Transparency, Noise Cancellation, Off]: key 3 is Off now.
         let (mut app, mut cmd_rx) = mk_app(0x200e);
         handle_key(&mut app, key(KeyCode::Char('3')));
+        let (_, cmd) = cmd_rx.try_recv().expect("allow off sent first");
+        assert!(matches!(
+            cmd,
+            DeviceCommand::ControlCommand(ControlCommandIdentifiers::AllowOffOption, ref v)
+                if v == &vec![0x01]
+        ));
+        let (_, cmd) = cmd_rx.try_recv().expect("listening mode sent");
+        assert!(matches!(
+            cmd,
+            DeviceCommand::ControlCommand(ControlCommandIdentifiers::ListeningMode, ref v)
+                if v == &vec![AirPodsNoiseControlMode::Off.to_byte()]
+        ));
+        // One past the last row stays inert.
+        handle_key(&mut app, key(KeyCode::Char('4')));
         assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn off_with_off_listening_mode_disabled_enables_it_first() {
+        let (mut app, mut cmd_rx) = mk_app(PRO2);
+        // Rows: [Transparency, Adaptive, Noise Cancellation, Off].
+        handle_key(&mut app, key(KeyCode::Char('4')));
+        let (_, first) = cmd_rx.try_recv().expect("allow off sent first");
+        assert!(matches!(
+            first,
+            DeviceCommand::ControlCommand(ControlCommandIdentifiers::AllowOffOption, ref v)
+                if v == &vec![0x01]
+        ));
+        let (_, second) = cmd_rx.try_recv().expect("listening mode sent");
+        assert!(matches!(
+            second,
+            DeviceCommand::ControlCommand(ControlCommandIdentifiers::ListeningMode, ref v)
+                if v == &vec![AirPodsNoiseControlMode::Off.to_byte()]
+        ));
+        assert!(cmd_rx.try_recv().is_err());
+        let s = match app.selected_device() {
+            Some(DeviceState::AirPods(s)) => s,
+            _ => panic!("no device"),
+        };
+        assert!(s.allow_off_mode);
+        assert_eq!(s.listening_mode, AirPodsNoiseControlMode::Off);
+    }
+
+    #[test]
+    fn off_with_off_listening_mode_enabled_sends_only_the_mode() {
+        let (mut app, mut cmd_rx) = mk_app(PRO2);
+        if let Some(DeviceState::AirPods(s)) = app.devices.get_mut(MAC_A) {
+            s.allow_off_mode = true;
+        }
+        handle_key(&mut app, key(KeyCode::Char('4')));
+        let (_, cmd) = cmd_rx.try_recv().expect("listening mode sent");
+        assert!(matches!(
+            cmd,
+            DeviceCommand::ControlCommand(ControlCommandIdentifiers::ListeningMode, ref v)
+                if v == &vec![AirPodsNoiseControlMode::Off.to_byte()]
+        ));
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn m_switches_the_microphone_on_and_off() {
+        let (mut app, mut cmd_rx) = mk_app(PRO2);
+        handle_key(&mut app, key(KeyCode::Char('m')));
+        let (mac, cmd) = cmd_rx.try_recv().expect("microphone command");
+        assert_eq!(mac, MAC_A);
+        assert!(matches!(cmd, DeviceCommand::SetMicrophoneMode(true)));
+
+        // The daemon reports the result; the next key press asks for the opposite.
+        app.handle_event(AppEvent::MicrophoneMode {
+            mac: MAC_A.into(),
+            active: true,
+        });
+        handle_key(&mut app, key(KeyCode::Char('m')));
+        let (_, cmd) = cmd_rx.try_recv().expect("microphone command");
+        assert!(matches!(cmd, DeviceCommand::SetMicrophoneMode(false)));
+    }
+
+    #[test]
+    fn m_does_nothing_on_a_device_without_a_session() {
+        let (mut app, mut cmd_rx) = mk_app(PRO2);
+        app.handle_event(AppEvent::DeviceDisconnected(MAC_A.into()));
+        app.handle_event(AppEvent::DeviceNearby {
+            mac: MAC_A.into(),
+            name: "Pods".into(),
+            product_id: PRO2,
+        });
+        handle_key(&mut app, key(KeyCode::Char('m')));
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn space_on_the_microphone_hfp_row_switches_to_hfp() {
+        let (mut app, mut cmd_rx) = mk_app(PRO2);
+        handle_key(&mut app, key(KeyCode::Tab)); // → Settings
+        focus_row(&mut app, "Microphone (HFP)");
+        handle_key(&mut app, key(KeyCode::Char(' ')));
+        let (mac, cmd) = cmd_rx.try_recv().expect("microphone command");
+        assert_eq!(mac, MAC_A);
+        assert!(matches!(cmd, DeviceCommand::SetMicrophoneMode(true)));
+    }
+
+    #[test]
+    fn right_on_the_microphone_hfp_row_switches_the_same_way() {
+        let (mut app, mut cmd_rx) = mk_app(PRO2);
+        handle_key(&mut app, key(KeyCode::Tab)); // → Settings
+        focus_row(&mut app, "Microphone (HFP)");
+        handle_key(&mut app, key(KeyCode::Right));
+        let (_, cmd) = cmd_rx.try_recv().expect("microphone command");
+        assert!(matches!(cmd, DeviceCommand::SetMicrophoneMode(true)));
+        // Already on: Left is the one that turns it off; Right (on) is a no-op.
+        app.handle_event(AppEvent::MicrophoneMode {
+            mac: MAC_A.into(),
+            active: true,
+        });
+        handle_key(&mut app, key(KeyCode::Right));
+        assert!(cmd_rx.try_recv().is_err());
+        handle_key(&mut app, key(KeyCode::Left));
+        let (_, cmd) = cmd_rx.try_recv().expect("microphone command");
+        assert!(matches!(cmd, DeviceCommand::SetMicrophoneMode(false)));
     }
 
     #[test]
@@ -1085,15 +1304,15 @@ mod tests {
         assert_eq!(visited.len(), selectable, "some rows were unreachable");
     }
 
-    /// Off Listening Mode adds and removes a row in the other section, which
-    /// must not leave that section's cursor pointing past the end.
+    /// The Off row is permanent now, so turning Off Listening Mode off must
+    /// leave the Noise Control cursor where it was.
     #[test]
     fn toggling_off_listening_mode_keeps_the_noise_cursor_valid() {
         let (mut app, mut cmd_rx) = mk_app(PRO2);
         if let Some(DeviceState::AirPods(s)) = app.devices.get_mut(MAC_A) {
             s.allow_off_mode = true;
         }
-        // Sit on the last noise row, which only exists while Off is allowed.
+        // Sit on the last noise row.
         handle_key(&mut app, key(KeyCode::Down));
         handle_key(&mut app, key(KeyCode::Down));
         handle_key(&mut app, key(KeyCode::Down));
@@ -1109,6 +1328,9 @@ mod tests {
                 if v == &vec![0x02]
         ));
 
+        // The Off row stays drawn, so the section still has all four rows and
+        // the cursor cannot point past the end.
+        assert_eq!(app.noise_control_rows(), 4);
         handle_key(&mut app, key(KeyCode::BackTab)); // → Noise Control
         assert!(app.section_row < app.noise_control_rows());
     }

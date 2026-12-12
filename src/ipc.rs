@@ -45,6 +45,8 @@ pub fn update_snapshot(snapshot: &mut Vec<AppEvent>, event: &AppEvent) {
                 AppEvent::DeviceConnected { mac: m, .. } => m != mac,
                 AppEvent::DeviceNearby { mac: m, .. } => m != mac,
                 AppEvent::AACPEvent(m, _) => m != mac,
+                // A new session starts with the microphone off.
+                AppEvent::MicrophoneMode { mac: m, .. } => m != mac,
                 _ => true,
             });
             snapshot.push(event.clone());
@@ -66,8 +68,13 @@ pub fn update_snapshot(snapshot: &mut Vec<AppEvent>, event: &AppEvent) {
                 AppEvent::DeviceNearby { mac: m, .. } => m != mac,
                 AppEvent::AACPEvent(m, _) => m != mac,
                 AppEvent::DeviceDisconnected(m) => m != mac,
+                AppEvent::MicrophoneMode { mac: m, .. } => m != mac,
                 _ => true,
             });
+        }
+        AppEvent::MicrophoneMode { mac, .. } => {
+            snapshot.retain(|e| !matches!(e, AppEvent::MicrophoneMode { mac: m, .. } if m == mac));
+            snapshot.push(event.clone());
         }
         AppEvent::AACPEvent(mac, aacp_event) => {
             // For control commands / battery, replace previous of same variant per device
@@ -179,6 +186,16 @@ impl IpcServer {
     /// Run the IPC server, accepting connections on the Unix socket.
     pub async fn run(&self) -> std::io::Result<()> {
         let path = socket_path()?;
+        // A live daemon already owns the socket. Two daemons would open two
+        // AACP links to the same AirPods, and the device answers only one: the
+        // other reports "sent nothing" and keeps retrying while the first
+        // session starves. Refuse to start instead of stealing the socket.
+        if UnixStream::connect(&path).await.is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "another airpods-tui daemon is already running",
+            ));
+        }
         // Remove stale socket - ignore NotFound, log other errors
         if let Err(e) = std::fs::remove_file(&path)
             && e.kind() != std::io::ErrorKind::NotFound
@@ -733,6 +750,78 @@ mod tests {
         );
         update_snapshot(&mut snap, &mk(vec![]));
         assert_eq!(count_aacp(&snap, MAC_A), 1);
+    }
+
+    #[test]
+    fn snapshot_keeps_the_last_microphone_mode_per_device() {
+        let mut snap = Vec::new();
+        let mode = |mac: &str, active| AppEvent::MicrophoneMode {
+            mac: mac.into(),
+            active,
+        };
+        update_snapshot(&mut snap, &mode(MAC_A, true));
+        update_snapshot(&mut snap, &mode(MAC_B, true));
+        update_snapshot(&mut snap, &mode(MAC_A, false));
+        assert_eq!(
+            snap.iter()
+                .filter(|e| matches!(e, AppEvent::MicrophoneMode { .. }))
+                .count(),
+            2
+        );
+        let a = snap.iter().find_map(|e| match e {
+            AppEvent::MicrophoneMode { mac, active } if mac == MAC_A => Some(*active),
+            _ => None,
+        });
+        assert_eq!(a, Some(false));
+    }
+
+    #[test]
+    fn snapshot_drops_microphone_mode_on_disconnect_and_reconnect() {
+        let mut snap = Vec::new();
+        update_snapshot(
+            &mut snap,
+            &AppEvent::DeviceConnected {
+                mac: MAC_A.into(),
+                name: "Pods".into(),
+                product_id: 0x2014,
+            },
+        );
+        update_snapshot(
+            &mut snap,
+            &AppEvent::MicrophoneMode {
+                mac: MAC_A.into(),
+                active: true,
+            },
+        );
+        assert!(
+            snap.iter()
+                .any(|e| matches!(e, AppEvent::MicrophoneMode { .. }))
+        );
+
+        // A fresh session starts with the microphone off.
+        update_snapshot(
+            &mut snap,
+            &AppEvent::DeviceConnected {
+                mac: MAC_A.into(),
+                name: "Pods".into(),
+                product_id: 0x2014,
+            },
+        );
+        assert!(
+            !snap
+                .iter()
+                .any(|e| matches!(e, AppEvent::MicrophoneMode { .. }))
+        );
+
+        update_snapshot(
+            &mut snap,
+            &AppEvent::MicrophoneMode {
+                mac: MAC_A.into(),
+                active: true,
+            },
+        );
+        update_snapshot(&mut snap, &AppEvent::DeviceDisconnected(MAC_A.into()));
+        assert!(snap.is_empty());
     }
 
     #[test]

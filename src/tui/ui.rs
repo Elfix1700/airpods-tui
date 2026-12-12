@@ -171,11 +171,13 @@ fn draw_airpods(f: &mut Frame, area: Rect, state: &AirPodsDeviceState, app: &App
 
     // Seen only through its broadcasts: state, but nothing to control.
     if !state.connected {
+        let connecting = app.selected_mac().is_some_and(|mac| app.is_connecting(mac));
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Length(bat_count + 2),
+                Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Fill(1),
             ])
@@ -190,6 +192,27 @@ fn draw_airpods(f: &mut Frame, area: Rect, state: &AirPodsDeviceState, app: &App
                 .style(Style::default().fg(DIM))
                 .alignment(Alignment::Center),
             chunks[2],
+        );
+        // The only action a nearby device offers: booking the link costs a
+        // round trip, so it is drawn as a key hint rather than a settings row.
+        let action = if connecting {
+            Line::from(Span::styled(
+                "  Connecting…",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ))
+        } else {
+            Line::from(vec![
+                Span::styled(
+                    "  [c] ",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("Connect", Style::default().fg(FG)),
+                Span::styled("  or Enter", Style::default().fg(DIM)),
+            ])
+        };
+        f.render_widget(
+            Paragraph::new(action).alignment(Alignment::Center),
+            chunks[3],
         );
         return;
     }
@@ -223,7 +246,7 @@ fn draw_airpods(f: &mut Frame, area: Rect, state: &AirPodsDeviceState, app: &App
     }
 
     // Full ANC view with boxes
-    let noise_count = noise_mode_list(state.has_adaptive, state.allow_off_mode).len() as u16;
+    let noise_count = noise_mode_list(state.has_adaptive).len() as u16;
     let settings_items = app.settings_items();
 
     let chunks = Layout::default()
@@ -300,7 +323,7 @@ fn draw_noise_options(
     section_row: usize,
     focused: bool,
 ) {
-    let noise_modes = noise_mode_list(state.has_adaptive, state.allow_off_mode);
+    let noise_modes = noise_mode_list(state.has_adaptive);
 
     let constraints: Vec<Constraint> = noise_modes.iter().map(|_| Constraint::Length(1)).collect();
     let rows = Layout::default()
@@ -374,6 +397,7 @@ fn draw_settings_table(
                 SettingsItem::Toggle { label, value, .. } => toggle_row(label, *value),
                 SettingsItem::CycleBit { label, value, .. } => toggle_row(label, *value),
                 SettingsItem::SinglePod { label, value } => toggle_row(label, *value),
+                SettingsItem::Microphone { label, value } => toggle_row(label, *value),
                 SettingsItem::HoldMode { label, value, .. } => {
                     let val_str = if *value == 1 { "Siri" } else { "Noise Control" };
                     Row::new(vec![
@@ -578,9 +602,10 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         app.selected_device(),
         Some(DeviceState::AirPods(s)) if s.has_anc
     );
-    let hint = |key: &'static str, action: &'static str| {
+    // `&str` rather than `&'static str`: the digit range depends on the model.
+    let hint = |key: &str, action: &'static str| {
         [
-            Span::styled(key, Style::default().fg(ACCENT)),
+            Span::styled(key.to_string(), Style::default().fg(ACCENT)),
             Span::styled(" ", Style::default()),
             Span::styled(action, Style::default().fg(DIM)),
             Span::styled("  ", Style::default()),
@@ -588,17 +613,32 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     };
 
     let mut hints: Vec<Span> = Vec::new();
+    // Without a session the only useful key is the one that opens it.
+    if matches!(
+        app.selected_device(),
+        Some(DeviceState::AirPods(s)) if !s.connected
+    ) {
+        hints.extend(hint("c", "connect"));
+    }
     if has_anc {
         hints.extend(hint("tab", "section"));
     }
     hints.extend(hint("↑↓", "navigate"));
     hints.extend(hint("space", "select"));
+    hints.extend(hint("m", "mic"));
     if has_anc {
-        hints.extend(hint("1-3", "noise"));
+        hints.extend(hint(&format!("1-{}", app.noise_control_rows()), "noise"));
     }
     hints.extend(hint("r", "rename"));
     hints.extend(hint("i", "info"));
     hints.extend(hint("q", "quit"));
+    // Session state from the daemon, like the audio warning below.
+    if matches!(
+        app.selected_device(),
+        Some(DeviceState::AirPods(s)) if s.mic_active
+    ) {
+        hints.push(Span::styled("MIC (HFP)", Style::default().fg(ACCENT)));
+    }
     if app.audio_unavailable {
         hints.push(Span::styled(
             "PulseAudio unavailable",
@@ -718,17 +758,17 @@ fn draw_info_popup(f: &mut Frame, area: Rect, state: &AirPodsDeviceState) {
 }
 
 /// Ordered list of noise control modes shown in the TUI.
-/// Order: Transparency → Adaptive (if available) → Noise Cancellation → Off (if allowed).
-/// Must match the row→mode mapping in `events::activate_noise_row`.
-pub fn noise_mode_list(has_adaptive: bool, allow_off: bool) -> Vec<AirPodsNoiseControlMode> {
+/// Order: Transparency → Adaptive (if available) → Noise Cancellation → Off.
+/// Off is always drawn on ANC models; when the device has Off Listening Mode
+/// disabled, selecting it enables that first (see `events::set_noise_mode`).
+/// Must match the row→mode mapping in `events::select_noise_row`.
+pub fn noise_mode_list(has_adaptive: bool) -> Vec<AirPodsNoiseControlMode> {
     let mut modes = vec![AirPodsNoiseControlMode::Transparency];
     if has_adaptive {
         modes.push(AirPodsNoiseControlMode::Adaptive);
     }
     modes.push(AirPodsNoiseControlMode::NoiseCancellation);
-    if allow_off {
-        modes.push(AirPodsNoiseControlMode::Off);
-    }
+    modes.push(AirPodsNoiseControlMode::Off);
     modes
 }
 
@@ -777,32 +817,7 @@ mod tests {
 
     #[test]
     fn noise_mode_list_minimal() {
-        let m = noise_mode_list(false, false);
-        assert_eq!(
-            m,
-            vec![
-                AirPodsNoiseControlMode::Transparency,
-                AirPodsNoiseControlMode::NoiseCancellation,
-            ]
-        );
-    }
-
-    #[test]
-    fn noise_mode_list_with_adaptive() {
-        let m = noise_mode_list(true, false);
-        assert_eq!(
-            m,
-            vec![
-                AirPodsNoiseControlMode::Transparency,
-                AirPodsNoiseControlMode::Adaptive,
-                AirPodsNoiseControlMode::NoiseCancellation,
-            ]
-        );
-    }
-
-    #[test]
-    fn noise_mode_list_with_off() {
-        let m = noise_mode_list(false, true);
+        let m = noise_mode_list(false);
         assert_eq!(
             m,
             vec![
@@ -811,6 +826,30 @@ mod tests {
                 AirPodsNoiseControlMode::Off,
             ]
         );
+    }
+
+    #[test]
+    fn noise_mode_list_with_adaptive() {
+        let m = noise_mode_list(true);
+        assert_eq!(
+            m,
+            vec![
+                AirPodsNoiseControlMode::Transparency,
+                AirPodsNoiseControlMode::Adaptive,
+                AirPodsNoiseControlMode::NoiseCancellation,
+                AirPodsNoiseControlMode::Off,
+            ]
+        );
+    }
+
+    /// Off used to require Off Listening Mode on the device; it is now always
+    /// drawn on ANC models and selecting it enables that setting first.
+    #[test]
+    fn off_is_listed_without_off_listening_mode() {
+        for has_adaptive in [false, true] {
+            let m = noise_mode_list(has_adaptive);
+            assert_eq!(m.last(), Some(&AirPodsNoiseControlMode::Off));
+        }
     }
 
     #[test]
@@ -874,7 +913,7 @@ mod tests {
 
     #[test]
     fn noise_mode_list_full() {
-        let m = noise_mode_list(true, true);
+        let m = noise_mode_list(true);
         assert_eq!(m.len(), 4);
         assert_eq!(m[0], AirPodsNoiseControlMode::Transparency);
         assert_eq!(m[1], AirPodsNoiseControlMode::Adaptive);
@@ -886,7 +925,7 @@ mod tests {
     fn noise_mode_list_order_is_stable() {
         // Activate-noise-row in events.rs maps section_row index to this list.
         // Transparency must be first so key('1') and row 0 align with it.
-        let m = noise_mode_list(true, true);
+        let m = noise_mode_list(true);
         assert_eq!(m[0], AirPodsNoiseControlMode::Transparency);
     }
 }

@@ -9,8 +9,9 @@ A terminal UI for managing AirPods on Linux, built for [Omarchy](https://omarchy
 - **Battery** per pod, case, and headphone (Max), with color indicators and low-battery desktop notifications at 20% and 10% (via the daemon). The case reports its level whenever a pod sits inside; the last known value is retained (marked "last seen") while you wear both pods
 - **Case lid** open/closed next to the case level whenever a pod sits in the case, both while connected and from the proximity broadcasts afterwards
 - **Noise control**: Transparency, Adaptive, Noise Cancellation and Off (model-aware; Adaptive
-  only on capable devices, Off only while Off Listening Mode is on). Number keys pick the mode
-  by its row, so the digits always match what is drawn
+  only on capable devices). Off is always listed on ANC models; selecting it enables Off
+  Listening Mode on the device first if needed. Number keys pick the mode by its row, so the
+  digits always match what is drawn
 - **Settings panel**, dynamically built per model and grouped the way Apple's own
   AirPods settings are, so a row is findable by whatever it is called on the phone:
   - *Audio & Routing*: Conversation Awareness (Pro 2, Pro 3, Pro USB-C, 4 ANC, Max 2),
@@ -33,6 +34,13 @@ A terminal UI for managing AirPods on Linux, built for [Omarchy](https://omarchy
 - **Device renaming**: sets both the AACP name and the BlueZ alias
 - **Volume swipe synced** to system volume via configurable commands; your Volume Swipe on/off choice is remembered per device and re-applied on connect
 - **Auto audio rerouting** to the AirPods sink when playback starts or the buds go in your ears
+- **Microphone (HFP)** toggle (`m`): use the AirPods microphone for recording and calls. Switches
+  the card to the headset profile and routes the default source; playback drops to HFP quality
+  while active. Not persisted across sessions
+- **Connect from the TUI**: a device shown as `○ nearby` gets a `[c] Connect` line in the
+  middle pane; `c` (or `Enter`) asks BlueZ to connect it, shows `Connecting…` while the
+  request is in flight, and starts the AACP session as soon as the link is up — including
+  when BlueZ already considered the device connected
 - **Automatic iPhone ↔ Linux handoff**: pauses local media when an Apple device takes audio ownership and reclaims the audio session once the peer stops playing (playback stays paused until you press play). Pressing play here takes the AirPods back from the iPhone
 - **Battery and in-ear state without a connection**, decoded from Apple's BLE proximity advertisements: the daemon keeps reporting while the buds sit in the case or belong to your iPhone, where the control channel has nothing to say. Battery comes back per-percent rather than in 10% steps
 - **Waybar integration** via JSON output (`--waybar` / `--waybar-watch`)
@@ -173,9 +181,10 @@ airpods-tui -v              # show version and exit
 | `Tab` / `Shift+Tab` | Cycle section (Noise Control / Settings) |
 | `↑` / `↓` | Navigate rows in current section |
 | `←` / `→` | Adjust slider/enum in Settings; switch device tab in Noise Control |
-| `Space` / `Enter` | Toggle / select focused row |
-| `1` / `2` / `3` | Noise mode shortcut (Transparency / Adaptive / Noise Cancellation) |
-| `c` | Toggle Conversation Awareness |
+| `Space` / `Enter` | Toggle / select focused row (`Enter` connects a nearby device) |
+| `1` / `2` / `3` / `4` | Noise mode by row (Transparency / Adaptive / Noise Cancellation / Off) |
+| `m` | Toggle microphone (HFP) |
+| `c` | Connect a nearby device; toggles Conversation Awareness once connected |
 | `r` | Rename device |
 | `i` | Show device info popup (model, firmware, serial) |
 
@@ -203,6 +212,11 @@ battery_alert_command = ["notify-send", "AirPods", "{}"]
 # highest-priority A2DP profile, the one WirePlumber would choose (AAC on AirPods).
 # a2dp_profile = "a2dp-sink-sbc_xq"
 
+# Optional: card profile used for the microphone (HFP). Unset, the daemon picks
+# the highest-priority headset profile (mSBC on AirPods). Pin
+# headset-head-unit-cvsd to force narrowband.
+# hfp_profile = "headset-head-unit"
+
 # Watch BLE proximity advertisements for state while the control channel is down
 ble_scan = true
 
@@ -210,8 +224,8 @@ ble_scan = true
 auto_connect = true
 ```
 
-Set any command to `[]` to disable that integration. `restart_audio_server` and
-`a2dp_profile` default to unset.
+Set any command to `[]` to disable that integration. `restart_audio_server`,
+`a2dp_profile` and `hfp_profile` default to unset.
 
 ### Codec
 
@@ -224,6 +238,66 @@ Current releases move the card back to AAC on the next activation; to do it by h
 ```bash
 pactl set-card-profile bluez_card.XX_XX_XX_XX_XX_XX a2dp-sink
 ```
+
+### Microphone (HFP)
+
+A2DP has no microphone, so the mic needs the card on a headset profile. Pressing `m`
+(or the *Microphone (HFP)* settings row) switches the card to the best available
+headset profile — `headset-head-unit` with mSBC when offered, CVSD otherwise — makes
+the AirPods' `bluez_input` source the default and moves recording
+streams onto it. It also unmutes that source: WirePlumber can leave the
+Bluetooth loopback muted after a profile switch, and a muted source records
+zeros. Playback follows the card, so it drops to headset quality until the
+toggle is switched off again, which restores AAC and the previous default
+source.
+
+While headset mode is on, a silent keep-alive stream plays into the sink: AirPods
+only send microphone data once audio is sent their way, and the SCO link drops
+without a stream. The daemon also re-asserts HFP instead of A2DP when the buds go
+back in, playback starts, or ownership is reclaimed, so the microphone is not lost
+to the next handoff.
+
+Requires PipeWire (or PulseAudio) with HFP/mSBC support; no extra packages or
+services are needed.
+
+Troubleshooting:
+
+- `pactl list cards` must show a headset profile as active: `headset-head-unit`
+  (mSBC), or `headset-head-unit` with `codec CVSD` when mSBC is disabled. Older
+  PipeWire versions also list a separate `headset-head-unit-cvsd`.
+- `spa.bluez5: Failure in Bluetooth audio transport` together with
+  `acquire failed: Invalid argument (-22)` in `journalctl --user -u wireplumber`,
+  and a `bluez_input` node that goes `running -> error` about 20 ms after capture
+  starts, means the controller refused the eSCO link below this app. On most
+  affected controllers that is the kernel/BlueZ bug tracked as bluez#2562.
+  On an Intel 3168 the firmware advertises `Enhanced Setup Synchronous Connection`
+  (0x043d) but rejects it with `0x12`, while the legacy `Setup Synchronous
+  Connection` (0x0428) works; the fix is the patched `btusb.ko` in
+  `/home/elfix/airpods-mic-kernel-fix/` (quirk only for `8087:0aa7`). With it
+  installed, `scripts/mic-test.sh` captures audio (`rms > 0`).
+  - Removing mSBC from WirePlumber's codecs (`bluez5.codecs = [ sbc sbc_xq aac cvsd ]`)
+    and restarting WirePlumber with a reconnect fixes some controllers.
+  - The upstream #2562 series is not in 7.3.7 and PipeWire commit `710136cc`
+    (reject `AT+BCC` while SCO setup is in progress) is not in 1.6.12; a kernel
+    or PipeWire build carrying those, or a USB controller that handles eSCO,
+    remain the routes for other hardware. The phone can still use the
+    microphone meanwhile.
+  - AirPods can also send the microphone as AAC-ELD over Apple's own AACP
+    channel, bypassing SCO entirely (LibrePods, airpods-helper). That is
+    experimental, uses the AACP session airpods-tui also needs, and has not
+    been validated on AirPods 4.
+- Turn Bluetooth off on any phone or Mac the AirPods are also connected to while
+  testing; a second host can hold the HFP link.
+- `scripts/mic-test.sh` automates the isolation: it lists other connected Bluetooth
+  hosts, records a take from the HFP source and reports RMS, then prints the
+  kernel/BlueZ/PipeWire versions and pending upgrades. Exit code `0` means audio
+  was captured, `2` only silence, `3` it could not test. `-s N` sets the take
+  length, `-y` skips the prompt, `-k` leaves the card on HFP.
+- WirePlumber may move the profile itself when an application opens the mic; that
+  is fine while mic mode is on, and switching the toggle off puts the card back
+  on A2DP.
+- After upgrading the package, restart the daemon so it knows the new command:
+  `systemctl --user restart airpods-tui`.
 
 Volume and battery-alert commands run asynchronously with a five-second timeout.
 Timed-out commands are terminated and logged; volume updates keep the latest pending
