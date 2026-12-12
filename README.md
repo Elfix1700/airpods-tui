@@ -2,6 +2,11 @@
 
 A terminal UI for managing AirPods on Linux, built for [Omarchy](https://omarchy.org/). Speaks Apple's AACP control channel over Bluetooth to expose battery, noise mode, conversation awareness, stem controls, and the rest of the iOS settings panel from a keyboard-driven TUI.
 
+> **This fork** ([Elfix1700/airpods-tui](https://github.com/Elfix1700/airpods-tui))
+> adds working **HFP microphone** support and the **Intel 3168 controller fix**.
+> Prebuilt binaries are on the [releases page](https://github.com/Elfix1700/airpods-tui/releases).
+> Details: [HFP microphone](#hfp-microphone-this-fork) · [Intel 3168 fix](contrib/intel-3168/README.md).
+
 ![airpods-tui](airpods-tui.png)
 
 ## Features
@@ -47,9 +52,55 @@ A terminal UI for managing AirPods on Linux, built for [Omarchy](https://omarchy
 - **Background daemon** with Unix-socket IPC so the TUI launches instantly
 - **28 Apple/Beats models** with per-model capability detection; unknown Apple devices fall back to safe defaults
 
+## HFP microphone (this fork)
+
+Upstream switches the card profile but the microphone stays silent on some controllers. This
+fork carries the complete path, verified end to end on AirPods 4 ANC:
+
+- `m` (or the *Microphone (HFP)* settings row) puts the card on the best headset profile,
+  makes `bluez_input` the default source, **unmutes** it and moves existing recording streams
+  onto it; toggling off restores A2DP and the previous default source.
+- A silent keep-alive plays into the AirPods sink while HFP is active, because the buds only
+  send microphone data when audio is going their way. HFP is re-asserted when they go back in,
+  playback starts or ownership is reclaimed.
+- `hfp_profile` in the config pins a specific headset profile
+  (e.g. `headset-head-unit-cvsd`); the default picks the highest-priority one.
+- The daemon refuses to start when another instance owns the IPC socket, so two processes
+  cannot fight over the AACP link.
+- `scripts/mic-test.sh` isolates the test: lists other hosts holding the AirPods, records a
+  take from the HFP source, reports RMS, and prints BlueZ/PipeWire/kernel versions.
+- `contrib/intel-3168/` contains the `btusb` quirk for the Intel 3168: its firmware rejects
+  `Enhanced Setup Synchronous Connection` (0x043d) with `0x12` for every packet type, while the
+  legacy `Setup Synchronous Connection` (0x0428) works. Without that module the TUI toggles the
+  profile but the link still fails on this controller.
+
+Verified capture (Intel 3168, AirPods 4 ANC, kernel 7.3.7-arch1-1, CVSD 8 kHz):
+
+```
+Setup Synchronous Co.. (0x01|0x0028)  Packet type: 0x0380
+  -> Status: Success (0x00)
+Synchronous Connect Complete (0x2c)   Status: Success (0x00)  Handle: 257
+pw-record: length=4.990312s max=0.448181 rms=0.046018
+```
+
 ## Installation
 
-### Arch / Omarchy (AUR)
+### Prebuilt binary (this fork)
+
+```bash
+# download airpods-tui-0.4.0-x86_64.tar.gz from
+# https://github.com/Elfix1700/airpods-tui/releases/latest
+tar xf airpods-tui-0.4.0-x86_64.tar.gz
+cd airpods-tui-0.4.0-x86_64
+sudo install -Dm755 airpods-tui /usr/bin/airpods-tui
+sudo install -Dm644 airpods-tui.service /usr/lib/systemd/user/airpods-tui.service
+```
+
+Then follow [Apple DeviceID setup](#apple-deviceid-setup) and
+[Enable the daemon](#enable-the-daemon). On an Intel 3168 also install the
+[controller fix](contrib/intel-3168/README.md).
+
+### Arch / Omarchy (AUR, upstream packages)
 
 ```bash
 yay -S airpods-tui-bin    # prebuilt x86_64 binary, fastest
@@ -81,7 +132,7 @@ sudo apt install pkg-config libpulse-dev libdbus-1-dev
 ```
 
 ```bash
-git clone https://github.com/annoyedmilk/airpods-tui.git
+git clone https://github.com/Elfix1700/airpods-tui.git
 cd airpods-tui
 cargo build --release
 sudo install -Dm755 target/release/airpods-tui /usr/bin/airpods-tui

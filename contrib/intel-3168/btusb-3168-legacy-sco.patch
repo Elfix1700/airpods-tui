@@ -1,0 +1,33 @@
+--- a/drivers/bluetooth/btusb_main.c
++++ b/drivers/bluetooth/btusb_main.c
+@@ -68,6 +68,7 @@
+ #define BTUSB_INTEL_NO_WBS_SUPPORT	BIT(26)
+ #define BTUSB_ACTIONS_SEMI		BIT(27)
+ #define BTUSB_BARROT			BIT(28)
++#define BTUSB_INTEL_BROKEN_ESCO		BIT(29)
+ 
+ static const struct usb_device_id btusb_table[] = {
+ 	/*
+@@ -515,6 +516,7 @@
+ 						     BTUSB_INTEL_BROKEN_SHUTDOWN_LED },
+ 	{ USB_DEVICE(0x8087, 0x0a2b), .driver_info = BTUSB_INTEL_COMBINED },
+ 	{ USB_DEVICE(0x8087, 0x0aa7), .driver_info = BTUSB_INTEL_COMBINED |
++						     BTUSB_INTEL_BROKEN_ESCO |
+ 						     BTUSB_INTEL_BROKEN_SHUTDOWN_LED },
+ 	{ USB_DEVICE(0x8087, 0x0aaa), .driver_info = BTUSB_INTEL_COMBINED },
+ 
+@@ -4377,6 +4379,14 @@
+ 
+ 		if (id->driver_info & BTUSB_INTEL_BROKEN_SHUTDOWN_LED)
+ 			btintel_set_flag(hdev, INTEL_BROKEN_SHUTDOWN_LED);
++
++		/* The 3168 firmware advertises Enhanced Setup Synchronous
++		 * Connection but rejects every attempt with 0x12 Invalid HCI
++		 * Command Parameters.  The legacy Setup Synchronous Connection
++		 * command with the same parameters works.
++		 */
++		if (id->driver_info & BTUSB_INTEL_BROKEN_ESCO)
++			hci_set_quirk(hdev, HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN);
+ 	}
+ 
+ 	if (id->driver_info & BTUSB_MARVELL)

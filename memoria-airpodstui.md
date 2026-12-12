@@ -550,9 +550,11 @@ va chiusa e riaperta per vedere la 0.3.3.
 
 ## 9. Stato attuale
 
-- Codice: 0.3.3 funzionante per connect, noise control Off e toggle mic; **mic HFP funzionante**
+- Codice: 0.4.0 funzionante per connect, noise control Off e toggle mic; **mic HFP funzionante**
   con il `btusb.ko` patchato per Intel 3168 (`Setup Synchronous Connection` legacy 0x0428).
-- Repo: 11 file modificati, **+1594 / −115**, tutto in questo commit.
+- Repo: 13 file modificati nel commit HFP, fork pubblico
+  `Elfix1700/airpods-tui`, release `v0.4.0` con binario x86_64 e `btusb.ko` per
+  `7.3.7-arch1-1`.
 - Sistema: daemon utente attivo sulla 0.3.3, AirPods connesse, card su `a2dp-sink`;
   `btusb` caricato da `/lib/modules/7.3.7-arch1-1/updates/btusb.ko.zst`
   (srcversion `E647DB455C1DE8F91C3418E`).
