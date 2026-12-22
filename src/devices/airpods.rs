@@ -252,6 +252,9 @@ impl AirPodsDevice {
             .await;
         drop(mc_listener);
 
+        let audio_rx = aacp_manager.install_audio_channel().await;
+        crate::hires_mic::spawn(aacp_manager.clone(), media_controller.clone(), audio_rx);
+
         // OwnsConnection reports feed the handoff FSM. On loss it pauses
         // MPRIS but leaves the bluez profile in A2DP: switching the profile
         // to "off" here forced wireplumber to renegotiate when audio came

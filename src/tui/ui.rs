@@ -637,7 +637,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         app.selected_device(),
         Some(DeviceState::AirPods(s)) if s.mic_active
     ) {
-        hints.push(Span::styled("MIC (HFP)", Style::default().fg(ACCENT)));
+        hints.push(Span::styled("MIC", Style::default().fg(ACCENT)));
     }
     if app.audio_unavailable {
         hints.push(Span::styled(

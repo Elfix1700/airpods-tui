@@ -1184,6 +1184,8 @@ struct MediaControllerState {
     mic_keepalive: Option<KeepAlive>,
     /// Default source to put back when headset mode is switched off.
     prev_default_source: Option<String>,
+    /// Virtual PipeWire source for AACP `0x58` AAC-ELD mic when available.
+    hires_mic_source: Option<String>,
     app_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::tui::app::AppEvent>>,
 }
 
@@ -1212,6 +1214,7 @@ impl MediaControllerState {
             mic_active: false,
             mic_keepalive: None,
             prev_default_source: None,
+            hires_mic_source: None,
             app_tx,
         }
     }
@@ -1691,13 +1694,15 @@ impl MediaController {
 
     pub async fn activate_a2dp_profile(&self) {
         debug!("Entering activate_a2dp_profile");
-        // Headset mode owns the card while it is on: re-assert HFP rather than
-        // fight it, so ear detection, play and reclaim all keep the microphone
-        // instead of dragging the card back to A2DP underneath it.
-        if self.state.lock().await.mic_active {
-            debug!("Microphone mode is on, re-asserting HFP instead of A2DP");
-            self.activate_hfp_profile().await;
-            return;
+        // Headset mode owns the card only when using HFP (not the AACP hi-res mic).
+        {
+            let state = self.state.lock().await;
+            if state.mic_active && state.hires_mic_source.is_none() {
+                drop(state);
+                debug!("Microphone mode is on (HFP), re-asserting HFP instead of A2DP");
+                self.activate_hfp_profile().await;
+                return;
+            }
         }
         let state = self.state.lock().await;
 
@@ -1846,15 +1851,92 @@ impl MediaController {
         }
     }
 
-    /// Turn headset (HFP) mode on or off.
+    /// Register or clear the AACP `0x58` hi-res virtual source name.
+    pub async fn set_hires_mic_source(&self, source: Option<String>) {
+        self.state.lock().await.hires_mic_source = source;
+    }
+
+    /// Briefly suspend and resume the AirPods A2DP sink to recover stereo after `0x58` STOP.
+    pub async fn reset_a2dp_transport(&self) {
+        let (mac, audio_tx) = {
+            let state = self.state.lock().await;
+            (state.connected_device_mac.clone(), state.audio_tx.clone())
+        };
+        if mac.is_empty() {
+            return;
+        }
+        let Some(sink_name) = audio_cmd_get_sink_name_by_mac(&audio_tx, &mac).await else {
+            return;
+        };
+        info!(
+            "Resetting A2DP transport (suspend/resume) for {}",
+            sink_name
+        );
+        let _ = audio_cmd_suspend_sink(&audio_tx, &sink_name, true).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = audio_cmd_suspend_sink(&audio_tx, &sink_name, false).await;
+    }
+
+    /// Turn AirPods microphone routing on or off.
     ///
-    /// On is a profile switch plus source routing; off gives the card back to
-    /// A2DP and restores whatever the default source was.
+    /// When the AACP hi-res virtual source is present, switches the default
+    /// source to it while keeping the BlueZ card in A2DP stereo; otherwise
+    /// falls back to switching the card to HFP.
     pub async fn set_microphone_mode(&self, on: bool) {
-        let active = self.state.lock().await.mic_active;
+        let (active, hires_source, audio_tx) = {
+            let state = self.state.lock().await;
+            (
+                state.mic_active,
+                state.hires_mic_source.clone(),
+                state.audio_tx.clone(),
+            )
+        };
         if on == active {
             // Idempotent: report the state again so the UI cannot drift.
             self.emit_microphone_mode(active).await;
+            return;
+        }
+
+        if let Some(hires_source) = hires_source {
+            if on {
+                let mut previous = self.state.lock().await.prev_default_source.clone();
+                if previous.is_none() {
+                    previous = audio_cmd_get_default_source(&audio_tx)
+                        .await
+                        .filter(|s| s != &hires_source);
+                }
+                if previous.is_some() {
+                    self.state.lock().await.prev_default_source = previous;
+                }
+                let ok = audio_cmd_set_default_source(&audio_tx, &hires_source).await;
+                if ok {
+                    audio_cmd_set_source_mute(&audio_tx, &hires_source, false).await;
+                    audio_cmd_move_all_source_outputs(&audio_tx, &hires_source).await;
+                    info!(
+                        "Routed default microphone to hi-res source {}",
+                        hires_source
+                    );
+                } else {
+                    warn!("Could not set default source to {}", hires_source);
+                }
+                self.state.lock().await.mic_active = ok;
+                self.emit_microphone_mode(ok).await;
+            } else {
+                let previous = {
+                    let mut state = self.state.lock().await;
+                    state.mic_active = false;
+                    state.prev_default_source.take()
+                };
+                if let Some(source) = previous {
+                    if audio_cmd_set_default_source(&audio_tx, &source).await {
+                        audio_cmd_move_all_source_outputs(&audio_tx, &source).await;
+                        info!("Restored default microphone to {}", source);
+                    } else {
+                        warn!("Could not restore the default source {}", source);
+                    }
+                }
+                self.emit_microphone_mode(false).await;
+            }
             return;
         }
 
@@ -1864,10 +1946,6 @@ impl MediaController {
                 state.prev_default_source.clone()
             };
             if previous.is_none() {
-                let audio_tx = {
-                    let state = self.state.lock().await;
-                    state.audio_tx.clone()
-                };
                 previous = audio_cmd_get_default_source(&audio_tx).await;
             }
             if previous.is_some() {
@@ -1881,11 +1959,11 @@ impl MediaController {
 
         // Off: clear the flag first, so the A2DP activation below is not
         // redirected straight back into headset mode.
-        let (previous, audio_tx) = {
+        let previous = {
             let mut state = self.state.lock().await;
             state.mic_active = false;
             state.mic_keepalive = None;
-            (state.prev_default_source.take(), state.audio_tx.clone())
+            state.prev_default_source.take()
         };
         if let Some(source) = previous
             && !audio_cmd_set_default_source(&audio_tx, &source).await

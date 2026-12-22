@@ -2,6 +2,7 @@ mod bluetooth;
 mod config;
 mod devices;
 mod handoff;
+mod hires_mic;
 mod ipc;
 mod media_controller;
 mod pulse_sinks;
@@ -931,6 +932,91 @@ async fn try_airpods_init(
     }
 }
 
+/// BlueZ leaves the adapter in this state after a dropped link's profile
+/// connects are still pending: every later Connect fails with
+/// `br-connection-unknown` until the adapter is power-cycled.
+fn is_stuck_connect_error(e: &bluer::Error) -> bool {
+    e.to_string().contains("br-connection-unknown")
+}
+
+/// Connect a device the user asked for, recovering once from the stuck BlueZ
+/// state. The power cycle drops every Bluetooth link, so it only happens when
+/// nothing else is connected.
+async fn connect_requested_device(adapter: &bluer::Adapter, addr: Address) -> Result<(), String> {
+    let device = adapter
+        .device(addr)
+        .map_err(|e| format!("No BlueZ device for {}: {}", addr, e))?;
+    if device.is_connected().await.unwrap_or(false) {
+        return Ok(());
+    }
+    match tokio::time::timeout(Duration::from_secs(20), device.connect()).await {
+        Ok(Ok(())) => {
+            info!("Connected {} on request", addr);
+            return Ok(());
+        }
+        Ok(Err(e)) if is_stuck_connect_error(&e) => {
+            log::warn!(
+                "Connecting {} failed: {}; retrying after an adapter power cycle",
+                addr,
+                e
+            );
+        }
+        Ok(Err(e)) => return Err(format!("Connecting {} failed: {}", addr, e)),
+        Err(_) => return Err(format!("Connecting {} timed out", addr)),
+    }
+    if another_device_connected(adapter, addr).await {
+        return Err(format!(
+            "Connecting {} failed: br-connection-unknown (another Bluetooth device is connected; not resetting the adapter)",
+            addr
+        ));
+    }
+    adapter
+        .set_powered(false)
+        .await
+        .map_err(|e| format!("Powering the adapter off failed: {}", e))?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    adapter
+        .set_powered(true)
+        .await
+        .map_err(|e| format!("Powering the adapter on failed: {}", e))?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let device = adapter
+        .device(addr)
+        .map_err(|e| format!("No BlueZ device for {} after adapter reset: {}", addr, e))?;
+    match tokio::time::timeout(Duration::from_secs(20), device.connect()).await {
+        Ok(Ok(())) => {
+            info!("Connected {} after adapter power cycle", addr);
+            Ok(())
+        }
+        Ok(Err(e)) => Err(format!(
+            "Connecting {} failed after adapter power cycle: {}",
+            addr, e
+        )),
+        Err(_) => Err(format!(
+            "Connecting {} timed out after adapter power cycle",
+            addr
+        )),
+    }
+}
+
+async fn another_device_connected(adapter: &bluer::Adapter, except: Address) -> bool {
+    let Ok(addrs) = adapter.device_addresses().await else {
+        // The adapter state is unknown: do not drop links we cannot see.
+        return true;
+    };
+    for addr in addrs {
+        if addr == except {
+            continue;
+        }
+        if let Ok(device) = adapter.device(addr)
+            && device.is_connected().await.unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn spawn_airpods_init(addr: Address, name: String, product_id: u16, ctx: AirPodsInitContext) {
     tokio::spawn(async move {
         if matches!(
@@ -961,6 +1047,9 @@ async fn bluetooth_main(
     let adapter = session.default_adapter().await?;
     adapter.set_powered(true).await?;
 
+    // Drop any orphaned hi-res mic PipeWire module left by a killed daemon.
+    hires_mic::cleanup_stale().await;
+
     // AVRCP volume monitor
     let vol_config = config.clone();
     tokio::spawn(async move {
@@ -974,18 +1063,30 @@ async fn bluetooth_main(
         let app_tx = app_tx.clone();
         let dm = device_managers.clone();
         let auto_connect = config.auto_connect;
+        // Losing the scan costs the fallback state, not the session, so the
+        // daemon keeps running on the AACP path alone. The scan ends whenever
+        // the adapter goes down (power cycle, rfkill, suspend) or BlueZ drops
+        // the discovery stream; restart it instead of losing the nearby state
+        // until the daemon is restarted.
         tokio::spawn(async move {
-            if let Err(e) = crate::bluetooth::ble_monitor::ble_advertisement_listener(
-                adapter,
-                app_tx,
-                dm,
-                auto_connect,
-            )
-            .await
-            {
-                // Losing the scan costs the fallback state, not the session, so
-                // the daemon keeps running on the AACP path alone.
-                log::warn!("BLE advertisement scan stopped: {}", e);
+            let mut warned = false;
+            loop {
+                if let Err(e) = crate::bluetooth::ble_monitor::ble_advertisement_listener(
+                    adapter.clone(),
+                    app_tx.clone(),
+                    dm.clone(),
+                    auto_connect,
+                )
+                .await
+                {
+                    if warned {
+                        log::debug!("BLE advertisement scan stopped: {}; retrying", e);
+                    } else {
+                        log::warn!("BLE advertisement scan stopped: {}; retrying", e);
+                        warned = true;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
     }
@@ -1024,13 +1125,6 @@ async fn bluetooth_main(
                     log::warn!("Invalid device address {}", mac);
                     continue;
                 };
-                let device = match adapter_cmd.device(addr) {
-                    Ok(device) => device,
-                    Err(e) => {
-                        log::warn!("No BlueZ device for {}: {}", mac, e);
-                        continue;
-                    }
-                };
                 let name = devices_cmd
                     .get(&mac)
                     .filter(|d| !d.name.is_empty())
@@ -1047,22 +1141,13 @@ async fn bluetooth_main(
                     config: cfg_cmd.clone(),
                     reconnect_tx: rtx_cmd.clone(),
                 };
+                let adapter_connect = adapter_cmd.clone();
                 // Off the dispatcher: one connect can take seconds and would
                 // stall commands for every other device.
                 tokio::spawn(async move {
-                    if !device.is_connected().await.unwrap_or(false) {
-                        match tokio::time::timeout(Duration::from_secs(20), device.connect()).await
-                        {
-                            Ok(Ok(())) => info!("Connected {} on request", addr),
-                            Ok(Err(e)) => {
-                                log::warn!("Connecting {} failed: {}", addr, e);
-                                return;
-                            }
-                            Err(_) => {
-                                log::warn!("Connecting {} timed out", addr);
-                                return;
-                            }
-                        }
+                    if let Err(e) = connect_requested_device(&adapter_connect, addr).await {
+                        log::warn!("{}", e);
+                        return;
                     }
                     // BlueZ emits Connected=true only on the transition. When
                     // the link is already up (a previous AACP session died),

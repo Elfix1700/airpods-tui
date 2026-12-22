@@ -371,6 +371,20 @@ async fn a_removed_object_is_classified_from_a_live_error() {
 }
 
 #[test]
+fn only_the_stuck_bluez_error_triggers_an_adapter_power_cycle() {
+    let stuck = bluer::Error {
+        kind: bluer::ErrorKind::Failed,
+        message: "br-connection-unknown".into(),
+    };
+    assert!(is_stuck_connect_error(&stuck));
+    let out_of_range = bluer::Error {
+        kind: bluer::ErrorKind::Failed,
+        message: "br-connection-page-timeout".into(),
+    };
+    assert!(!is_stuck_connect_error(&out_of_range));
+}
+
+#[test]
 fn device_path_supplies_address_even_after_object_removal() {
     assert_eq!(
         address_from_bluez_path(DEVICE_PATH).unwrap().to_string(),

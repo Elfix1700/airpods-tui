@@ -287,10 +287,9 @@ impl App {
             options: &["Automatic", "Always Right AirPod", "Always Left AirPod"],
             cmd: ControlCommandIdentifiers::MicMode,
         });
-        // Headset mode is plain Bluetooth, not an AirPods feature: offered on
-        // every model, unlike the rows gated on has_anc above.
+        // Routes the AirPods microphone (AAC-ELD over AACP when available, HFP fallback).
         audio.push(SettingsItem::Microphone {
-            label: "Microphone (HFP)",
+            label: "AirPods Microphone",
             value: s.mic_active,
         });
         audio.push(SettingsItem::Toggle {
@@ -1298,7 +1297,7 @@ mod tests {
             assert!(app.settings_items().iter().any(|i| matches!(
                 i,
                 SettingsItem::Microphone { label, value }
-                    if *label == "Microphone (HFP)" && !*value
+                    if *label == "AirPods Microphone" && !*value
             )));
         }
     }

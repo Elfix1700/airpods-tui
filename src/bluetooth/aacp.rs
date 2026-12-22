@@ -294,6 +294,8 @@ pub struct AACPManagerState {
     pub airpods_mac: Option<Address>,
     /// Broadcasts the opcode of every incoming packet for strict init sequencing.
     pub opcode_tx: tokio::sync::broadcast::Sender<u8>,
+    /// Receives raw `0x58` AAC-ELD microphone audio SDUs while a session is alive.
+    pub audio_tx: Option<mpsc::Sender<Vec<u8>>>,
 }
 
 impl AACPManagerState {
@@ -330,6 +332,7 @@ impl AACPManagerState {
             store_path,
             airpods_mac: None,
             opcode_tx: tokio::sync::broadcast::channel(16).0,
+            audio_tx: None,
         }
     }
 }
@@ -432,7 +435,41 @@ impl AACPManager {
     /// init drive their own retry.
     pub async fn disconnect(&self) {
         self.tasks.lock().await.abort_all();
-        self.state.lock().await.sender = None;
+        let mut state = self.state.lock().await;
+        state.sender = None;
+        state.audio_tx = None;
+    }
+
+    /// Install the channel that `recv_thread` forwards `0x58` audio SDUs to.
+    pub async fn install_audio_channel(&self) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel(256);
+        self.state.lock().await.audio_tx = Some(tx);
+        rx
+    }
+
+    /// Send a pre-framed AACP packet (including the 4-byte header).
+    pub async fn send_raw_packet(&self, data: &[u8]) -> Result<()> {
+        self.send_packet(data).await
+    }
+
+    /// Whether Conversation Awareness is currently reported on (`0x01`).
+    pub async fn is_conversation_detect_on(&self) -> bool {
+        self.state
+            .lock()
+            .await
+            .control_command_status_list
+            .iter()
+            .find(|s| s.identifier == ControlCommandIdentifiers::ConversationDetectConfig)
+            .is_some_and(|s| s.value.first() == Some(&0x01))
+    }
+
+    /// AirPods only stream mic audio when worn; allow when ear detection hasn't reported yet.
+    pub async fn can_stream_mic(&self) -> bool {
+        let state = self.state.lock().await;
+        match (state.ear_detection_left, state.ear_detection_right) {
+            (None, None) => true,
+            (l, r) => l == Some(EarDetectionStatus::InEar) || r == Some(EarDetectionStatus::InEar),
+        }
     }
 
     async fn send_packet(&self, data: &[u8]) -> Result<()> {
@@ -1252,7 +1289,7 @@ async fn save_device_entry(path: &std::path::Path, mac: &str, data: &DeviceData)
 }
 
 async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
-    let mut buf = vec![0u8; 1024];
+    let mut buf = vec![0u8; crate::hires_mic::MAX_SDU_LEN];
     loop {
         match sp.recv(&mut buf).await {
             Ok(0) => {
@@ -1261,6 +1298,12 @@ async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
             }
             Ok(n) => {
                 let data = &buf[..n];
+                if crate::hires_mic::is_audio_sdu(data) {
+                    if let Some(ref tx) = manager.state.lock().await.audio_tx {
+                        let _ = tx.try_send(data.to_vec());
+                    }
+                    continue;
+                }
                 if data.get(4) == Some(&opcodes::PROXIMITY_KEYS_RSP) {
                     debug!("Received {} bytes: proximity keys (redacted)", n);
                 } else {
@@ -1282,6 +1325,7 @@ async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
     }
     let mut state = manager.state.lock().await;
     state.sender = None;
+    state.audio_tx = None;
     // Notify listeners that the L2CAP connection is gone so they can trigger reconnect
     if let Some(tx) = &state.event_tx {
         let _ = tx.send(AACPEvent::ConnectionLost);

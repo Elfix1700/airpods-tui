@@ -1007,7 +1007,7 @@ mod tests {
     fn space_on_the_microphone_hfp_row_switches_to_hfp() {
         let (mut app, mut cmd_rx) = mk_app(PRO2);
         handle_key(&mut app, key(KeyCode::Tab)); // → Settings
-        focus_row(&mut app, "Microphone (HFP)");
+        focus_row(&mut app, "AirPods Microphone");
         handle_key(&mut app, key(KeyCode::Char(' ')));
         let (mac, cmd) = cmd_rx.try_recv().expect("microphone command");
         assert_eq!(mac, MAC_A);
@@ -1018,7 +1018,7 @@ mod tests {
     fn right_on_the_microphone_hfp_row_switches_the_same_way() {
         let (mut app, mut cmd_rx) = mk_app(PRO2);
         handle_key(&mut app, key(KeyCode::Tab)); // → Settings
-        focus_row(&mut app, "Microphone (HFP)");
+        focus_row(&mut app, "AirPods Microphone");
         handle_key(&mut app, key(KeyCode::Right));
         let (_, cmd) = cmd_rx.try_recv().expect("microphone command");
         assert!(matches!(cmd, DeviceCommand::SetMicrophoneMode(true)));
