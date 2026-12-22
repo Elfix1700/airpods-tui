@@ -3,9 +3,10 @@
 A terminal UI for managing AirPods on Linux, built for [Omarchy](https://omarchy.org/). Speaks Apple's AACP control channel over Bluetooth to expose battery, noise mode, conversation awareness, stem controls, and the rest of the iOS settings panel from a keyboard-driven TUI.
 
 > **This fork** ([Elfix1700/airpods-tui](https://github.com/Elfix1700/airpods-tui))
-> adds working **HFP microphone** support and the **Intel 3168 controller fix**.
+> adds a **kernel-independent HD AirPods microphone** over AACP (`0x58` AAC-ELD) that keeps
+> A2DP stereo active, plus an HFP fallback and the legacy [Intel 3168 fix](contrib/intel-3168/README.md).
 > Prebuilt binaries are on the [releases page](https://github.com/Elfix1700/airpods-tui/releases).
-> Details: [HFP microphone](#hfp-microphone-this-fork) · [Intel 3168 fix](contrib/intel-3168/README.md).
+> Details: [AirPods Microphone (AAC-ELD)](#airpods-microphone-aac-eld-this-fork).
 
 ![airpods-tui](airpods-tui.png)
 
@@ -39,9 +40,10 @@ A terminal UI for managing AirPods on Linux, built for [Omarchy](https://omarchy
 - **Device renaming**: sets both the AACP name and the BlueZ alias
 - **Volume swipe synced** to system volume via configurable commands; your Volume Swipe on/off choice is remembered per device and re-applied on connect
 - **Auto audio rerouting** to the AirPods sink when playback starts or the buds go in your ears
-- **Microphone (HFP)** toggle (`m`): use the AirPods microphone for recording and calls. Switches
-  the card to the headset profile and routes the default source; playback drops to HFP quality
-  while active. Not persisted across sessions
+- **AirPods Microphone** toggle (`m`): routes the default input to the `airpods_mic` AAC-ELD
+  source over AACP (`0x58`) while keeping **A2DP stereo** playback active (requires `libfdk-aac`,
+  works on every kernel without patches). Falls back to HFP if `libfdk-aac` is not installed. Not
+  persisted across sessions
 - **Connect from the TUI**: a device shown as `○ nearby` gets a `[c] Connect` line in the
   middle pane; `c` (or `Enter`) asks BlueZ to connect it, shows `Connecting…` while the
   request is in flight, and starts the AACP session as soon as the link is up — including
@@ -52,35 +54,34 @@ A terminal UI for managing AirPods on Linux, built for [Omarchy](https://omarchy
 - **Background daemon** with Unix-socket IPC so the TUI launches instantly
 - **28 Apple/Beats models** with per-model capability detection; unknown Apple devices fall back to safe defaults
 
-## HFP microphone (this fork)
+## AirPods Microphone (AAC-ELD, this fork)
 
-Upstream switches the card profile but the microphone stays silent on some controllers. This
-fork carries the complete path, verified end to end on AirPods 4 ANC:
+Standard Bluetooth HFP/eSCO fails on controllers such as the Intel 3168 across kernel upgrades.
+This fork streams the AirPods microphone directly over the existing AACP L2CAP channel (`PSM 0x1001`,
+opcode `0x58`) as mono **AAC-ELD** — bypassing HFP/eSCO completely and keeping **A2DP stereo**
+playback active on every kernel:
 
-- `m` (or the *Microphone (HFP)* settings row) puts the card on the best headset profile,
-  makes `bluez_input` the default source, **unmutes** it and moves existing recording streams
-  onto it; toggling off restores A2DP and the previous default source.
-- A silent keep-alive plays into the AirPods sink while HFP is active, because the buds only
-  send microphone data when audio is going their way. HFP is re-asserted when they go back in,
-  playback starts or ownership is reclaimed.
-- `hfp_profile` in the config pins a specific headset profile
-  (e.g. `headset-head-unit-cvsd`); the default picks the highest-priority one.
-- The daemon refuses to start when another instance owns the IPC socket, so two processes
-  cannot fight over the AACP link.
-- `scripts/mic-test.sh` isolates the test: lists other hosts holding the AirPods, records a
-  take from the HFP source, reports RMS, and prints BlueZ/PipeWire/kernel versions.
-- `contrib/intel-3168/` contains the `btusb` quirk for the Intel 3168: its firmware rejects
-  `Enhanced Setup Synchronous Connection` (0x043d) with `0x12` for every packet type, while the
-  legacy `Setup Synchronous Connection` (0x0428) works. Without that module the TUI toggles the
-  profile but the link still fails on this controller.
+- Requires only `libfdk-aac` installed at runtime (loaded via `dlopen`, no rebuild needed).
+- Appears in PipeWire/PulseAudio as **`AirPods Microphone`** (`airpods_mic`, 64 kHz mono,
+  `node.virtual=false`). Automatically removed when the AirPods disconnect.
+- Streams only while an app is actively recording (ignores 25 Hz peak-detect meters), with a soft
+  AGC (+18 dB max with `tanh` limiter), Conversational Awareness pause/restore, and a brief
+  suspend/resume of the A2DP sink on stop so stereo stays intact.
+- Pressing `m` (or toggling *AirPods Microphone* in Settings) switches the default source between
+  `airpods_mic` and the previous mic without leaving A2DP.
+- To prevent WirePlumber from switching to broken HFP automatically, run once:
+  ```bash
+  wpctl settings --save bluetooth.autoswitch-to-headset-profile false
+  ```
+- If `libfdk-aac` is not installed, `m` falls back to the HFP profile path (`hfp_profile` in config
+  and the legacy kernel quirk in `contrib/intel-3168/`).
 
-Verified capture (Intel 3168, AirPods 4 ANC, kernel 7.3.7-arch1-1, CVSD 8 kHz):
+Verified live on Arch Linux (`7.3.9-arch1-1` stock kernel, Intel 3168, AirPods 4 ANC):
 
 ```
-Setup Synchronous Co.. (0x01|0x0028)  Packet type: 0x0380
-  -> Status: Success (0x00)
-Synchronous Connect Complete (0x2c)   Status: Success (0x00)  Handle: 257
-pw-record: length=4.990312s max=0.448181 rms=0.046018
+Active Profile: a2dp-sink
+source: airpods_mic (s16le 1ch 64000Hz)
+pw-record: length=7.978667s peak=0.056854 rms=0.007410 (before AGC)
 ```
 
 ## Installation
@@ -88,17 +89,17 @@ pw-record: length=4.990312s max=0.448181 rms=0.046018
 ### Prebuilt binary (this fork)
 
 ```bash
-# download airpods-tui-0.4.0-x86_64.tar.gz from
+# download airpods-tui-0.5.0-x86_64.tar.gz from
 # https://github.com/Elfix1700/airpods-tui/releases/latest
-tar xf airpods-tui-0.4.0-x86_64.tar.gz
-cd airpods-tui-0.4.0-x86_64
+tar xf airpods-tui-0.5.0-x86_64.tar.gz
+cd airpods-tui-0.5.0-x86_64
 sudo install -Dm755 airpods-tui /usr/bin/airpods-tui
 sudo install -Dm644 airpods-tui.service /usr/lib/systemd/user/airpods-tui.service
 ```
 
 Then follow [Apple DeviceID setup](#apple-deviceid-setup) and
-[Enable the daemon](#enable-the-daemon). On an Intel 3168 also install the
-[controller fix](contrib/intel-3168/README.md).
+[Enable the daemon](#enable-the-daemon). For the HD AirPods microphone install `libfdk-aac`
+(Arch: `sudo pacman -S libfdk-aac`; Debian/Ubuntu: `libfdk-aac2`).
 
 ### Arch / Omarchy (AUR, upstream packages)
 
